@@ -153,21 +153,26 @@ describe("HTTP client against the server handler", () => {
 
 describe("quota report", () => {
 	test("is deterministic, distinguishes unavailable from unknown, and formats a table", async () => {
+		const codexWindows = [
+			{ label: "5h", usedPercent: 5, resetAtMs: 1_790_000_000_000 },
+			{ label: "7d", usedPercent: 12.5, resetAtMs: null },
+		];
+		const grokWeek = { label: "7d", usedPercent: 100, resetAtMs: null };
 		const report = await getQuotaReport({
 			async getQuota(provider) {
 				if (provider === "xai") {
-					return { provider, windows: [{ label: "7d", usedPercent: 100, resetAtMs: null }], readyAccounts: 0, totalAccounts: 1, fetchedAtMs: 0 };
+					return { provider, windows: [grokWeek], readyAccounts: 0, totalAccounts: 1, fetchedAtMs: 0 };
 				}
 				if (provider === "claude") throw new Error("down");
-				return { ...quota, windows: [{ label: "5h", usedPercent: 5, resetAtMs: null }, { label: "7d", usedPercent: 12.5, resetAtMs: null }] };
+				return { ...quota, windows: codexWindows };
 			},
 		});
 		expect(report).toEqual({
 			version: 1,
 			families: [
-				{ family: "codex", status: "available", usedPercent: 12.5, readyAccounts: 1, totalAccounts: 2 },
-				{ family: "claude", status: "unknown", usedPercent: null, readyAccounts: 0, totalAccounts: 0 },
-				{ family: "grok", status: "unavailable", usedPercent: 100, readyAccounts: 0, totalAccounts: 1 },
+				{ family: "codex", status: "available", usedPercent: 12.5, windows: codexWindows, readyAccounts: 1, totalAccounts: 2 },
+				{ family: "claude", status: "unknown", usedPercent: null, windows: [], readyAccounts: 0, totalAccounts: 0 },
+				{ family: "grok", status: "unavailable", usedPercent: 100, windows: [grokWeek], readyAccounts: 0, totalAccounts: 1 },
 			],
 		});
 		expect(formatQuotaReport(report)).toBe(

@@ -120,6 +120,28 @@ A loopback quota URL is the server host's direct access and needs no key.
 On a remote host, a 404 means no credential on the server and is reported as
 `unavailable`.
 
+`cliproxyapi-util quota --json` prints `version: 1`. Each family has
+`usedPercent` (its most-used window) and `windows`, the `/quota/v1` windows
+with labels and reset times; `windows` is empty when the family is
+`unavailable` without credentials or `unknown`:
+
+```json
+{
+  "version": 1,
+  "families": [{
+    "family": "codex",
+    "status": "available",
+    "usedPercent": 42,
+    "windows": [
+      { "label": "5h", "usedPercent": 10, "resetAtMs": 1788454137000 },
+      { "label": "7d", "usedPercent": 42, "resetAtMs": 1788454137000 }
+    ],
+    "readyAccounts": 1,
+    "totalAccounts": 2
+  }]
+}
+```
+
 ## Checks
 
 ```sh

@@ -1,6 +1,9 @@
-/** `cliproxyapi-util quota` report. The JSON shape (`version: 1`) is stable. */
+/**
+ * `cliproxyapi-util quota` report. The JSON shape (`version: 1`) is stable;
+ * fields are only added.
+ */
 import type { QuotaClient } from "./client.ts";
-import type { ProviderQuota, QuotaProvider } from "./providers.ts";
+import type { ProviderQuota, QuotaProvider, QuotaWindow } from "./providers.ts";
 
 export type RouteFamily = "codex" | "claude" | "grok";
 export type Availability = "available" | "unavailable" | "unknown";
@@ -8,7 +11,10 @@ export type Availability = "available" | "unavailable" | "unknown";
 export interface QuotaReportEntry {
 	family: RouteFamily;
 	status: Availability;
+	/** The most-used window's percent: what limits the family first. */
 	usedPercent: number | null;
+	/** Every window of the server's selected account, as `/quota/v1` reports them. */
+	windows: QuotaWindow[];
 	readyAccounts: number;
 	totalAccounts: number;
 }
@@ -26,12 +32,13 @@ const ROUTE_FAMILIES: readonly { family: RouteFamily; provider: QuotaProvider }[
 
 function entry(family: RouteFamily, quota: ProviderQuota | null): QuotaReportEntry {
 	if (quota === null) {
-		return { family, status: "unavailable", usedPercent: null, readyAccounts: 0, totalAccounts: 0 };
+		return { family, status: "unavailable", usedPercent: null, windows: [], readyAccounts: 0, totalAccounts: 0 };
 	}
 	return {
 		family,
 		status: quota.readyAccounts > 0 ? "available" : "unavailable",
 		usedPercent: Math.max(...quota.windows.map((window) => window.usedPercent)),
+		windows: quota.windows,
 		readyAccounts: quota.readyAccounts,
 		totalAccounts: quota.totalAccounts,
 	};
@@ -43,7 +50,7 @@ export async function getQuotaReport(client: QuotaClient): Promise<QuotaReport> 
 			try {
 				return entry(family, await client.getQuota(provider));
 			} catch {
-				return { family, status: "unknown", usedPercent: null, readyAccounts: 0, totalAccounts: 0 };
+				return { family, status: "unknown", usedPercent: null, windows: [], readyAccounts: 0, totalAccounts: 0 };
 			}
 		}),
 	);
