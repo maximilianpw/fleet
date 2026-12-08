@@ -4,6 +4,9 @@ import { join } from "node:path";
 import {
 	CLAUDE_USAGE_URL,
 	CODEX_USAGE_URL,
+	DEFAULT_CACHE_TTL_MS,
+	DEFAULT_MAX_STALE_MS,
+	DEFAULT_MIN_BACKOFF_MS,
 	XAI_USAGE_URL,
 	createQuotaReader,
 	type Fetch,
@@ -60,7 +63,7 @@ describe("credential reader", () => {
 		expect(quota?.windows[0]?.usedPercent).toBe(80);
 	});
 
-	test("caches per provider until the TTL expires, and force bypasses it", async () => {
+	test("asks each account at most once per TTL, shared with /metrics", async () => {
 		await using dir = await credentialDirectory({ "a.json": codexAccounts["ready.json"] });
 		let clock = 1_000;
 		const { fetch, calls } = countingFetch(() => Response.json(codexPayload(5)));
@@ -69,14 +72,58 @@ describe("credential reader", () => {
 		await reader.getQuota("codex");
 		clock += 14_999;
 		await reader.getQuota("codex");
+		await reader.getAccountQuotas();
 		expect(calls).toHaveLength(1);
 
-		await reader.getQuota("codex", { force: true });
-		expect(calls).toHaveLength(2);
-
-		clock += 15_000;
+		clock += 1;
+		await reader.getAccountQuotas();
 		await reader.getQuota("codex");
+		expect(calls).toHaveLength(2);
+	});
+
+	test("concurrent callers share one upstream request per account", async () => {
+		await using dir = await credentialDirectory(codexAccounts);
+		const { fetch, calls } = countingFetch(async () => {
+			await Bun.sleep(10);
+			return Response.json(codexPayload(5));
+		});
+		const reader = createQuotaReader({ credentialDirectory: dir.path, fetch });
+
+		await Promise.all([reader.getQuota("codex"), reader.getQuota("codex"), reader.getAccountQuotas()]);
+		expect(calls).toHaveLength(2);
+	});
+
+	test("a failing account backs off exponentially, honouring a longer Retry-After", async () => {
+		await using dir = await credentialDirectory({ "a.json": { type: "claude", access_token: "t" } });
+		let clock = 1_000;
+		let retryAfter = "0";
+		const { fetch, calls } = countingFetch(
+			() => new Response(null, { status: 429, headers: { "retry-after": retryAfter } }),
+		);
+		const reader = createQuotaReader({ credentialDirectory: dir.path, fetch, now: () => clock });
+		const attempt = () => reader.getQuota("claude").catch(() => undefined);
+
+		await attempt();
+		await attempt();
+		expect(calls).toHaveLength(1);
+
+		clock += DEFAULT_MIN_BACKOFF_MS;
+		await attempt();
+		expect(calls).toHaveLength(2);
+		clock += DEFAULT_MIN_BACKOFF_MS;
+		await attempt();
+		expect(calls).toHaveLength(2);
+		clock += DEFAULT_MIN_BACKOFF_MS;
+		retryAfter = "3600";
+		await attempt();
 		expect(calls).toHaveLength(3);
+
+		clock += 3_599_999;
+		await attempt();
+		expect(calls).toHaveLength(3);
+		clock += 1;
+		await attempt();
+		expect(calls).toHaveLength(4);
 	});
 
 	test("returns null without enabled credentials and skips unusable files", async () => {
@@ -135,22 +182,20 @@ describe("credential reader", () => {
 		expect(performance.now() - started).toBeLessThan(2_000);
 	});
 
-	test("a caller abort cancels upstream requests", async () => {
+	test("a caller abort ends its wait but not the shared upstream request", async () => {
 		await using dir = await credentialDirectory({ "a.json": codexAccounts["ready.json"] });
-		let upstreamSignal: AbortSignal | undefined;
-		const fetch: Fetch = (_input, init) =>
-			new Promise((_resolve, reject) => {
-				upstreamSignal = init?.signal ?? undefined;
-				init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
-			});
+		const answer = Promise.withResolvers<Response>();
+		const { fetch, calls } = countingFetch(() => answer.promise);
+		const reader = createQuotaReader({ credentialDirectory: dir.path, fetch });
 		const controller = new AbortController();
-		const pending = createQuotaReader({ credentialDirectory: dir.path, fetch }).getQuota("codex", {
-			signal: controller.signal,
-		});
+		const pending = reader.getQuota("codex", { signal: controller.signal });
 		await Bun.sleep(10);
 		controller.abort();
 		await expect(pending).rejects.toThrow();
-		expect(upstreamSignal?.aborted).toBe(true);
+
+		answer.resolve(Response.json(codexPayload(5)));
+		expect((await reader.getQuota("codex"))?.windows[0]?.usedPercent).toBe(5);
+		expect(calls).toHaveLength(1);
 	});
 
 	test("reports every account across providers, marking failures without throwing", async () => {
@@ -171,12 +216,14 @@ describe("credential reader", () => {
 			{
 				provider: "claude",
 				account: "claude-main",
+				up: true,
 				quota: { ready: true, windows: [{ label: "7d", usedPercent: 12, resetAtMs: null }] },
 			},
-			{ provider: "codex", account: "exhausted", quota: null },
+			{ provider: "codex", account: "exhausted", up: false, quota: null },
 			{
 				provider: "codex",
 				account: "ready",
+				up: true,
 				quota: { ready: true, windows: [{ label: "7d", usedPercent: 5, resetAtMs: 1_788_454_137_000 }] },
 			},
 		]);
@@ -228,39 +275,34 @@ describe("credential reader", () => {
 			};
 		}
 
-		test("serves the last good answer when a refresh fails for every account", async () => {
+		test("serves the last good answer, and its age, when a refresh fails for every account", async () => {
 			await using dir = await credentialDirectory(oneCodex);
 			const { reader, first, advance, fail } = await readerAfterSuccess(dir.path);
-			advance(20_000);
+			advance(DEFAULT_CACHE_TTL_MS);
 			fail();
 
 			const served = await reader.getQuota("codex");
 			expect(served).toEqual(first);
 			expect(served?.fetchedAtMs).toBe(1_000);
+			expect(await reader.getAccountQuotas()).toEqual([
+				{ provider: "codex", account: "a", up: false, quota: expect.objectContaining({ ready: true }) },
+			]);
 		});
 
 		test("stops serving the last good answer once it is too old", async () => {
 			await using dir = await credentialDirectory(oneCodex);
 			const { reader, advance, fail } = await readerAfterSuccess(dir.path);
-			advance(200_000);
+			advance(DEFAULT_MAX_STALE_MS + 1);
 			fail();
 
 			await expect(reader.getQuota("codex")).rejects.toThrow(/failed for every account/);
-		});
-
-		test("force never returns a stale answer", async () => {
-			await using dir = await credentialDirectory(oneCodex);
-			const { reader, advance, fail } = await readerAfterSuccess(dir.path);
-			advance(20_000);
-			fail();
-
-			await expect(reader.getQuota("codex", { force: true })).rejects.toThrow(/failed for every account/);
+			expect((await reader.getAccountQuotas())[0]?.quota).toBeNull();
 		});
 
 		test("a provider whose credentials were removed is not served from memory", async () => {
 			await using dir = await credentialDirectory(oneCodex);
 			const { reader, advance, fail } = await readerAfterSuccess(dir.path);
-			advance(20_000);
+			advance(DEFAULT_CACHE_TTL_MS);
 			fail();
 			await rm(join(dir.path, "a.json"));
 

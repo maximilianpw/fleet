@@ -19,7 +19,7 @@ Moved here from `pi-config` (`cli/cliproxyapi-quota-server.ts`,
 | --- | --- |
 | 200 | JSON below, `cache-control: no-store` |
 | 404 | Unknown path or provider, non-GET method, or no enabled credential |
-| 503 | Every account's upstream request failed or timed out (8 s) and no answer from the last 2 minutes is held |
+| 503 | No account has an answer from the last hour |
 
 ```json
 {
@@ -32,10 +32,17 @@ Moved here from `pi-config` (`cli/cliproxyapi-quota-server.ts`,
 ```
 
 `windows` describes the least-used ready account, or the least-used account
-if none is ready. Results are cached per provider for 15 seconds. If a refresh then fails for every
-account, the last answer is served for up to 2 minutes; `fetchedAtMs` shows its
-age. Credential
-files are re-read on every uncached request. Tokens never leave the server.
+if none is ready, among accounts with an answer from the last hour.
+`fetchedAtMs` is the oldest of those answers.
+
+Provider usage endpoints rate-limit hard (Anthropic answers 429 with
+`retry-after: 0`), so the server asks each account's provider at most once
+every 5 minutes, however many requests and scrapes arrive. Concurrent
+requests share one upstream request, which times out after 8 seconds and is
+not cancelled when a client disconnects. A failed request backs off that
+account for 1 minute, doubling up to 30 minutes, or for the `Retry-After`
+delay if longer; meanwhile its last answer is served. Credential files are
+re-read on every request. Tokens never leave the server.
 
 ## Metrics
 
@@ -44,15 +51,15 @@ by `provider` and `account` (the credential filename without `.json`):
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |
-| `cliproxy_quota_up` | provider, account | 1 if the account's quota request succeeded |
+| `cliproxy_quota_up` | provider, account | 1 if the account's latest quota request succeeded |
 | `cliproxy_quota_ready` | provider, account | 1 if the provider accepts requests for it |
 | `cliproxy_quota_used_percent` | + window | Percentage of the window used |
 | `cliproxy_quota_reset_timestamp_seconds` | + window | Window reset, Unix seconds |
 
-Every scrape calls each account's provider API, uncached, so scrape every
-few minutes rather than at Prometheus' default interval. A failed account
-reports `cliproxy_quota_up 0` and no window series; an unreadable credential
-directory returns 503.
+Scrapes share the 5-minute per-account cache above, so a shorter scrape
+interval only repeats samples. An account whose latest request failed
+reports `cliproxy_quota_up 0` and keeps its window series while its last
+answer is under an hour old; an unreadable credential directory returns 503.
 
 ## Quota history
 

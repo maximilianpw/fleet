@@ -86,9 +86,10 @@ describe("metrics endpoint", () => {
 		{
 			provider: "codex",
 			account: "codex-a",
+			up: true,
 			quota: { ready: true, windows: [{ label: "7d", usedPercent: 42, resetAtMs: 1_788_454_137_000 }] },
 		},
-		{ provider: "claude", account: "claude-b", quota: null },
+		{ provider: "claude", account: "claude-b", up: false, quota: null },
 	];
 
 	function metricsReader(answer: () => Promise<AccountQuotaResult[]>): QuotaReader {

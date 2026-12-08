@@ -19,9 +19,15 @@ import {
 export const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 export const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 export const XAI_USAGE_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
-export const DEFAULT_CACHE_TTL_MS = 15_000;
+// Provider usage endpoints rate-limit far below what a per-request refresh
+// needs (Anthropic answers 429 with `retry-after: 0`), while the windows they
+// report span hours or days. So each account is asked at most once per TTL,
+// shared by every caller and by /metrics, and a failure backs off.
+export const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 8_000;
-export const DEFAULT_MAX_STALE_MS = 120_000;
+export const DEFAULT_MAX_STALE_MS = 60 * 60_000;
+export const DEFAULT_MIN_BACKOFF_MS = 60_000;
+export const DEFAULT_MAX_BACKOFF_MS = 30 * 60_000;
 
 /** The subset of `fetch` this service uses; injectable for tests. */
 export type Fetch = (url: string, init: RequestInit) => Promise<Response>;
@@ -38,25 +44,29 @@ export interface QuotaReaderOptions {
 	cacheTtlMs?: number;
 	requestTimeoutMs?: number;
 	maxStaleMs?: number;
+	minBackoffMs?: number;
+	maxBackoffMs?: number;
 	fetch?: Fetch;
 	now?: () => number;
 }
 
 export interface GetQuotaOptions {
-	force?: boolean;
 	signal?: AbortSignal;
 }
 
 export interface AccountQuotaResult {
 	provider: QuotaProvider;
 	account: string;
+	/** Whether the account's latest upstream request succeeded. */
+	up: boolean;
+	/** The latest answer no older than the stale limit. */
 	quota: AccountQuota | null;
 }
 
 export interface QuotaReader {
 	/** `null` when no enabled credential exists for the provider. */
 	getQuota(provider: QuotaProvider, options?: GetQuotaOptions): Promise<ProviderQuota | null>;
-	getAccountQuotas(options?: { signal?: AbortSignal }): Promise<AccountQuotaResult[]>;
+	getAccountQuotas(options?: GetQuotaOptions): Promise<AccountQuotaResult[]>;
 }
 
 async function readStoredCredentials(directory: string): Promise<StoredCredential[]> {
@@ -96,6 +106,32 @@ async function readStoredCredentials(directory: string): Promise<StoredCredentia
 	return records.filter((record): record is StoredCredential => record !== null);
 }
 
+class UpstreamError extends Error {
+	constructor(
+		message: string,
+		readonly retryAfterMs: number | null,
+	) {
+		super(message);
+	}
+}
+
+/** Retry-After in delta seconds; these providers do not send HTTP dates. */
+function retryAfterMs(value: string | null): number | null {
+	const trimmed = value?.trim();
+	return trimmed !== undefined && /^\d+$/.test(trimmed) ? Number(trimmed) * 1_000 : null;
+}
+
+/** Wait for a shared refresh; a caller's abort ends only its own wait. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+	if (signal === undefined) return promise;
+	if (signal.aborted) return Promise.reject(signal.reason);
+	return new Promise((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+	});
+}
+
 export function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
 	return signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal]);
@@ -129,7 +165,10 @@ async function fetchAccountQuota(
 
 	const response = await fetchImplementation(url, { headers, signal });
 	if (!response.ok) {
-		throw new Error(`${credential.provider} quota request failed with HTTP ${response.status}`);
+		throw new UpstreamError(
+			`${credential.provider} quota request failed with HTTP ${response.status}`,
+			retryAfterMs(response.headers.get("retry-after")),
+		);
 	}
 	const payload: unknown = await response.json();
 	if (credential.provider === "claude") return parseClaudeQuota(payload);
@@ -151,74 +190,117 @@ function selectAccountQuota(quotas: readonly AccountQuota[]): AccountQuota {
 	return selected;
 }
 
+interface AccountState {
+	last: { quota: AccountQuota; fetchedAtMs: number } | null;
+	up: boolean;
+	failures: number;
+	retryAtMs: number;
+	refreshing: Promise<void> | null;
+}
+
+interface AccountReading {
+	credential: StoredCredential;
+	up: boolean;
+	/** The last answer, if no older than the stale limit. */
+	last: AccountState["last"];
+}
+
 export function createQuotaReader(options: QuotaReaderOptions): QuotaReader {
 	const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
 	const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 	const maxStaleMs = options.maxStaleMs ?? DEFAULT_MAX_STALE_MS;
+	const minBackoffMs = options.minBackoffMs ?? DEFAULT_MIN_BACKOFF_MS;
+	const maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
 	const fetchImplementation = options.fetch ?? globalThis.fetch;
 	const now = options.now ?? Date.now;
-	const cache = new Map<QuotaProvider, ProviderQuota>();
+	// Keyed by credential file, so a refreshed token keeps the account's state.
+	const accounts = new Map<string, AccountState>();
+
+	function stateOf(credential: StoredCredential): AccountState {
+		const key = `${credential.provider}/${credential.account}`;
+		let state = accounts.get(key);
+		if (state === undefined) {
+			state = { last: null, up: false, failures: 0, retryAtMs: 0, refreshing: null };
+			accounts.set(key, state);
+		}
+		return state;
+	}
+
+	/** Ask upstream unless the answer is fresh, the account is backing off, or a request is running. */
+	function refresh(credential: StoredCredential, state: AccountState): Promise<void> {
+		if (state.refreshing !== null) return state.refreshing;
+		const current = now();
+		if (state.last !== null && current - state.last.fetchedAtMs < cacheTtlMs) return Promise.resolve();
+		if (current < state.retryAtMs) return Promise.resolve();
+
+		state.refreshing = fetchAccountQuota(fetchImplementation, credential, AbortSignal.timeout(requestTimeoutMs))
+			.then(
+				(quota) => {
+					state.last = { quota, fetchedAtMs: now() };
+					state.up = true;
+					state.failures = 0;
+					state.retryAtMs = 0;
+				},
+				(error: unknown) => {
+					state.up = false;
+					state.failures += 1;
+					const backoff = Math.min(maxBackoffMs, minBackoffMs * 2 ** (state.failures - 1));
+					const requested = error instanceof UpstreamError ? (error.retryAfterMs ?? 0) : 0;
+					state.retryAtMs = now() + Math.max(backoff, requested);
+				},
+			)
+			.finally(() => {
+				state.refreshing = null;
+			});
+		return state.refreshing;
+	}
+
+	async function readAccounts(
+		credentials: readonly StoredCredential[],
+		signal: AbortSignal | undefined,
+	): Promise<AccountReading[]> {
+		const entries = credentials.map((credential) => ({ credential, state: stateOf(credential) }));
+		await untilAborted(Promise.all(entries.map(({ credential, state }) => refresh(credential, state))), signal);
+		return entries.map(({ credential, state: { last, up } }) => {
+			const usable = last !== null && now() - last.fetchedAtMs <= maxStaleMs;
+			return { credential, up, last: usable ? last : null };
+		});
+	}
 
 	return {
 		async getQuota(provider, requestOptions = {}) {
-			const cached = cache.get(provider);
-			if (
-				requestOptions.force !== true &&
-				cached !== undefined &&
-				now() - cached.fetchedAtMs < cacheTtlMs
-			) {
-				return cached;
-			}
-
 			const credentials = (await readStoredCredentials(options.credentialDirectory)).filter(
 				(credential) => credential.provider === provider,
 			);
 			if (credentials.length === 0) return null;
 
-			const signal = requestSignal(requestOptions.signal, requestTimeoutMs);
-			const results = await Promise.allSettled(
-				credentials.map((credential) => fetchAccountQuota(fetchImplementation, credential, signal)),
+			const answers = (await readAccounts(credentials, requestOptions.signal)).flatMap(({ last }) =>
+				last === null ? [] : [last],
 			);
-			const quotas = results.flatMap((result) =>
-				result.status === "fulfilled" ? [result.value] : [],
-			);
-			if (quotas.length === 0) {
-				if (
-					requestOptions.force !== true &&
-					cached !== undefined &&
-					now() - cached.fetchedAtMs <= maxStaleMs
-				) {
-					return cached;
-				}
+			if (answers.length === 0) {
 				throw new Error(`${provider} quota request failed for every account`);
 			}
 
+			const quotas = answers.map(({ quota }) => quota);
 			const selected = selectAccountQuota(quotas);
-			const quota: ProviderQuota = {
+			return {
 				provider,
 				windows: selected.windows,
 				readyAccounts: quotas.filter((account) => account.ready).length,
 				totalAccounts: credentials.length,
-				fetchedAtMs: now(),
+				// The oldest answer used, so clients see how stale the report can be.
+				fetchedAtMs: Math.min(...answers.map(({ fetchedAtMs }) => fetchedAtMs)),
 			};
-			cache.set(provider, quota);
-			return quota;
 		},
 
 		async getAccountQuotas(requestOptions = {}) {
 			const credentials = await readStoredCredentials(options.credentialDirectory);
-			const signal = requestSignal(requestOptions.signal, requestTimeoutMs);
-			const results = await Promise.allSettled(
-				credentials.map((credential) => fetchAccountQuota(fetchImplementation, credential, signal)),
-			);
-			return credentials.map((credential, index) => {
-				const result = results[index];
-				return {
-					provider: credential.provider,
-					account: credential.account,
-					quota: result?.status === "fulfilled" ? result.value : null,
-				};
-			});
+			return (await readAccounts(credentials, requestOptions.signal)).map(({ credential, up, last }) => ({
+				provider: credential.provider,
+				account: credential.account,
+				up,
+				quota: last?.quota ?? null,
+			}));
 		},
 	};
 }

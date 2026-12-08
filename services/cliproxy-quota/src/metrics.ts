@@ -28,7 +28,7 @@ function formatFamily({ name, help, samples }: Family): string {
 export function formatQuotaMetrics(results: readonly AccountQuotaResult[]): string {
 	const up: Family = {
 		name: "cliproxy_quota_up",
-		help: "Whether the account's last quota request succeeded.",
+		help: "Whether the account's latest quota request succeeded.",
 		samples: [],
 	};
 	const ready: Family = {
@@ -47,9 +47,9 @@ export function formatQuotaMetrics(results: readonly AccountQuotaResult[]): stri
 		samples: [],
 	};
 
-	for (const { provider, account, quota } of results) {
+	for (const { provider, account, up: isUp, quota } of results) {
 		const accountLabels = { provider, account };
-		up.samples.push({ labels: accountLabels, value: quota === null ? 0 : 1 });
+		up.samples.push({ labels: accountLabels, value: isUp ? 1 : 0 });
 		if (quota === null) continue;
 		ready.samples.push({ labels: accountLabels, value: quota.ready ? 1 : 0 });
 
