@@ -13,7 +13,7 @@
       hash = "sha256-/WPog7ovK/ypPBZGsx6+9j4rHk0rMXyXidl2po2B828=";
     };
   };
-  revision = "c050425e8dcc70654bef4745ccf62eed699f39da";
+  revision = "5eef07041507dc9be71d0b02b5e8f4911055d7eb";
 in
   (buildGoModule.override {inherit go;}) {
     pname = "cliproxyapi";
@@ -22,7 +22,7 @@ in
       owner = "maximilianpw";
       repo = "CLIProxyAPI";
       rev = revision;
-      hash = "sha256-EstT1LdWNB4ZBwB4Ss2u1Eic1OFy9to+/mvpaeTA9kc=";
+      hash = "sha256-mwu8Lh95HPoQwoJraA+cnECm7Ph8InKqoL0apB5zVDU=";
     };
     vendorHash = "sha256-yMO0DdE0pjtFxWaQXV17enV8u0KA5fIUbE8Gui/RvWU=";
     subPackages = ["cmd/server"];

@@ -119,6 +119,7 @@ export function DashboardPage() {
       defaultValue: 'Weighted round robin',
     }),
     'fill-first': t('dashboard.routing_fill_first', { defaultValue: 'Fill first' }),
+    'expiring-first': t('dashboard.routing_expiring_first', { defaultValue: 'Expiring first' }),
   };
   const runtimeRows = [
     {
