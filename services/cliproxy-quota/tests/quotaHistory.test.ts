@@ -19,14 +19,18 @@ function matrix(metric: string, points: [number, number][]) {
 	};
 }
 
-function stubFetch({ management = 200, prometheus = 200 }: { management?: number; prometheus?: number } = {}) {
+function stubFetch({
+	management = 200,
+	prometheus = 200,
+	weight,
+}: { management?: number; prometheus?: number; weight?: unknown } = {}) {
 	const calls: { url: URL; headers: Headers }[] = [];
 	const fetch: Fetch = async (input, init) => {
 		const url = new URL(String(input));
 		calls.push({ url, headers: new Headers(init?.headers) });
 		if (url.origin === MANAGEMENT) {
 			return management === 200
-				? Response.json({ files: [{ name: "codex-main.json", auth_index: "7", type: "codex" }] })
+				? Response.json({ files: [{ name: "codex-main.json", auth_index: "7", type: "codex", weight }] })
 				: Response.json({ error: "nope" }, { status: management });
 		}
 		if (prometheus !== 200) return new Response("down", { status: prometheus });
@@ -71,6 +75,26 @@ describe("quota history handler", () => {
 			'cliproxy_quota_reset_timestamp_seconds{provider="codex"}[7200s]',
 		]);
 		expect(calls.slice(1).every((call) => !call.headers.has("authorization"))).toBe(true);
+	});
+
+	test("weighs each account by its credential's scheduling weight", async () => {
+		for (const [weight, expected] of [
+			[20, 20],
+			["5", 5],
+			[undefined, 1],
+			["lots", 1],
+		] as const) {
+			const { fetch } = stubFetch({ weight });
+			const handle = createQuotaHistoryHandler({ prometheusUrl: PROMETHEUS, managementUrl: MANAGEMENT, fetch, now: () => now });
+			const response = await handle(request(`/observability/quota/pools?from=${now - 7_200_000}&to=${now}`), "pools");
+			const body = (await response.json()) as { pools: { accounts: { weight: number; share: number }[] }[] };
+			expect(body.pools[0]?.accounts[0]).toMatchObject({ weight: expected, share: 1 });
+		}
+
+		const { fetch } = stubFetch({ weight: 0 });
+		const handle = createQuotaHistoryHandler({ prometheusUrl: PROMETHEUS, managementUrl: MANAGEMENT, fetch, now: () => now });
+		const body = (await (await handle(request("/observability/quota/pools"), "pools")).json()) as { pools: unknown[] };
+		expect(body.pools).toEqual([]);
 	});
 
 	test("serves history with the backend's sample shape and default 24-hour range", async () => {

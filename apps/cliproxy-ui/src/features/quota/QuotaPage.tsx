@@ -25,6 +25,7 @@ import type { AuthFileItem, ResolvedTheme } from '@/types';
 import { getQuotaCacheKey, getQuotaDisplayName } from '@/utils/quota/identity';
 import { getTypeLabel } from '@/features/authFiles/constants';
 import { ProviderTabs } from '@/features/authFiles/components/ProviderTabs';
+import { DEFAULT_CREDENTIAL_WEIGHT, readCredentialWeight } from '@/utils/credentialWeight';
 import { QuotaHeader } from './components/QuotaHeader';
 import { QuotaCard } from './components/QuotaCard';
 import { QuotaTimeline } from './components/QuotaTimeline';
@@ -286,7 +287,11 @@ export function QuotaPage() {
         const group = filteredEntries.filter((entry) => entry.type === type);
         if (group.length === 0) return [];
         const loaded = group.filter((entry) => getQuota(entry)?.status === 'success').length;
-        return [buildLedgerRollup(type, group.map(ledgerFor), loaded, ledgerNow)];
+        const credentials = group.map((entry) => ({
+          ...ledgerFor(entry),
+          weight: Math.max(0, readCredentialWeight(entry.file.weight) ?? DEFAULT_CREDENTIAL_WEIGHT),
+        }));
+        return [buildLedgerRollup(type, credentials, loaded, ledgerNow)];
       }),
     [filteredEntries, getQuota, ledgerFor, ledgerNow]
   );

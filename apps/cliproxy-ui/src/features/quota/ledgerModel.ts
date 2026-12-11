@@ -190,17 +190,19 @@ export const quotaLevel = (remaining: number | null): QuotaLevel => {
 export interface LedgerRollupLimit {
   key: string;
   label: string;
-  /** Sum of remaining percents across reporting credentials. */
+  /** Remaining percents of reporting credentials, each times its share. */
   total: number;
-  /** 100 × number of reporting credentials. */
+  /** 100 × the reporting credentials' shares. */
   capacity: number;
+  /** How many credentials report this limit. */
+  reporting: number;
   /** Per-credential remaining, in credential order; null = not reported/loaded. */
   segments: (number | null)[];
   /** Soonest reset among reporting credentials that are below 100%. */
   nextResetAtMs: number | null;
 }
 
-/** Average of reporting credentials; missing reports are not counted as zero. */
+/** Weighted average of reporting credentials; missing reports are not counted as zero. */
 export function averageQuotaRemaining(
   limit: Pick<LedgerRollupLimit, 'total' | 'capacity'>
 ): number | null {
@@ -216,19 +218,29 @@ export interface LedgerRollup {
   secondary: LedgerRollupLimit[];
 }
 
+export interface WeightedLedgerCredential extends LedgerCredential {
+  /** The credential's scheduling weight, which should match its plan size; 0 means unrouted. */
+  weight: number;
+}
+
 /**
  * Roll a provider's credentials up into one summary cell.
  *
  * Limits are grouped by key. Only keys reported by the most credentials are
  * eligible for the headline, so a model-scoped limit present on one account
- * can't outrank the account-wide window everyone shares.
+ * can't outrank the account-wide window everyone shares. Each credential counts
+ * by its weight over the largest weight, so a Pro account weighted 20 and a
+ * Plus account weighted 1 average to the Pro account's state, not halfway.
  */
 export function buildLedgerRollup(
   provider: QuotaProviderType,
-  credentials: LedgerCredential[],
+  credentials: WeightedLedgerCredential[],
   loadedCount: number,
   now: number
 ): LedgerRollup {
+  const largest = Math.max(0, ...credentials.map((credential) => credential.weight));
+  const shareOf = (index: number) =>
+    largest > 0 ? Math.max(0, credentials[index].weight) / largest : 1;
   // Map iteration keeps first-seen order, which is the provider's own row order.
   const byKey = new Map<string, { label: string; values: (number | null)[]; resets: number[] }>();
 
@@ -252,23 +264,26 @@ export function buildLedgerRollup(
   });
 
   const limits: LedgerRollupLimit[] = Array.from(byKey, ([key, bucket]) => {
-    const reported = bucket.values.filter((value): value is number => value !== null);
+    const reported = bucket.values.flatMap((value, index) =>
+      value === null ? [] : [{ value, share: shareOf(index) }]
+    );
     return {
       key,
       label: bucket.label,
-      total: Math.round(reported.reduce((sum, value) => sum + value, 0)),
-      capacity: reported.length * 100,
+      total: reported.reduce((sum, { value, share }) => sum + value * share, 0),
+      capacity: reported.reduce((sum, { share }) => sum + share, 0) * 100,
+      reporting: reported.length,
       segments: bucket.values,
       nextResetAtMs: bucket.resets.length > 0 ? Math.min(...bucket.resets) : null,
     };
   });
 
-  const maxReporting = Math.max(0, ...limits.map((limit) => limit.capacity));
+  const maxReporting = Math.max(0, ...limits.map((limit) => limit.reporting));
   const share = (limit: LedgerRollupLimit) =>
     limit.capacity > 0 ? limit.total / limit.capacity : Number.POSITIVE_INFINITY;
   const primary =
     limits
-      .filter((limit) => limit.capacity === maxReporting && limit.capacity > 0)
+      .filter((limit) => limit.reporting === maxReporting && limit.capacity > 0)
       .reduce<LedgerRollupLimit | null>(
         (best, limit) => (best === null || share(limit) < share(best) ? limit : best),
         null

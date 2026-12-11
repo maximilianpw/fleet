@@ -18,6 +18,10 @@ export interface Point {
 export interface PoolAccount extends Sample {
 	name: string;
 	burn: number | null;
+	/** The credential's scheduling weight; 1 when it sets none. */
+	weight: number;
+	/** `weight` over the pool's largest weight: this account's size relative to the biggest one. */
+	share: number;
 }
 
 export interface Projection {
@@ -28,12 +32,18 @@ export interface Projection {
 	emptyAccounts: { name: string; at: number }[];
 }
 
+/**
+ * One provider's accounts added up. Accounts count in proportion to their scheduling weight, so
+ * a 20-weight Pro account and a 1-weight Plus account make a 105% pool, not 200%: `capacity`,
+ * `remaining`, `burn` and the projection are in percent of the largest account.
+ */
 export interface Pool {
 	provider: string;
 	accountCount: number;
 	capacity: number;
 	remaining: number;
 	burn: number | null;
+	/** `burn` as percent of `capacity` per hour. */
 	drain: number | null;
 	points: Point[];
 	accounts: PoolAccount[];
@@ -116,30 +126,55 @@ export function rate(samples: readonly Sample[], now: number, hours: number): nu
 	return elapsed < 5 * 60_000 ? null : consumed / (elapsed / HOUR_MS);
 }
 
-export function pools(samples: readonly Sample[], now: number, hours: number, multiplier: number): Pool[] {
+export const DEFAULT_WEIGHT = 1;
+
+/**
+ * Credential scheduling weights by account, as CLIProxyAPI's weighted round robin reads them.
+ * A missing account weighs `DEFAULT_WEIGHT`; a weight of 0 takes the account out of routing,
+ * so it is left out of the pool.
+ */
+export type Weights = ReadonlyMap<string, number>;
+
+export function pools(
+	samples: readonly Sample[],
+	now: number,
+	hours: number,
+	multiplier: number,
+	weights: Weights = new Map(),
+): Pool[] {
 	const grouped = history(samples);
-	const byProvider = new Map<string, PoolAccount[]>();
+	const byProvider = new Map<string, Omit<PoolAccount, "share">[]>();
 	for (const [name, series] of Object.entries(grouped)) {
 		const last = series.at(-1) as Sample;
+		const weight = weights.get(last.account) ?? DEFAULT_WEIGHT;
+		if (weight <= 0) continue;
 		const accounts = byProvider.get(last.provider) ?? [];
-		accounts.push({ ...last, name, burn: rate(series, now, hours) });
+		accounts.push({ ...last, name, burn: rate(series, now, hours), weight });
 		byProvider.set(last.provider, accounts);
 	}
 
 	return [...byProvider.entries()]
 		.map(([provider, all]): Pool => {
 			const active = all.filter((account) => account.at >= now - hours * HOUR_MS);
-			const accounts = active.length > 0 ? active : all;
+			const members = active.length > 0 ? active : all;
+			const largest = Math.max(...members.map((account) => account.weight));
+			const accounts: PoolAccount[] = members.map((account) => ({
+				...account,
+				share: account.weight / largest,
+			}));
 			accounts.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+			const shares = accounts.reduce((total, account) => total + account.share, 0);
 			const known = accounts.every((account) => account.burn !== null);
-			const burn = known ? accounts.reduce((total, account) => total + (account.burn ?? 0), 0) : null;
+			const burn = known
+				? accounts.reduce((total, account) => total + (account.burn ?? 0) * account.share, 0)
+				: null;
 			return {
 				provider,
 				accountCount: accounts.length,
-				capacity: accounts.length * 100,
-				remaining: accounts.reduce((total, account) => total + account.remaining, 0),
+				capacity: shares * 100,
+				remaining: accounts.reduce((total, account) => total + account.remaining * account.share, 0),
 				burn,
-				drain: burn === null ? null : burn / accounts.length,
+				drain: burn === null ? null : burn / shares,
 				points: recorded(accounts, grouped),
 				accounts,
 				projection: project(accounts, now, hours, multiplier),
@@ -161,6 +196,7 @@ function recorded(accounts: readonly PoolAccount[], grouped: Record<string, Samp
 	const points: Point[] = [];
 	if (start > end) return points;
 	events.sort((left, right) => left.at - right.at);
+	const shares = new Map(accounts.map((account) => [account.name, account.share]));
 	const values = new Map<string, number>();
 	let total = 0;
 	for (let index = 0; index < events.length; ) {
@@ -169,7 +205,7 @@ function recorded(accounts: readonly PoolAccount[], grouped: Record<string, Samp
 		while (index < events.length && (events[index] as Sample).at === at) {
 			const sample = events[index] as Sample;
 			const name = sampleName(sample);
-			total += sample.remaining - (values.get(name) ?? 0);
+			total += (sample.remaining - (values.get(name) ?? 0)) * (shares.get(name) ?? 0);
 			values.set(name, sample.remaining);
 			index++;
 		}
@@ -210,9 +246,11 @@ function project(accounts: readonly PoolAccount[], now: number, hours: number, m
 		) {
 			return unavailable();
 		}
+		// Simulated in the account's own percent; `share` converts what it adds to the pool.
 		const accountRate = (account.burn * multiplier) / HOUR_MS;
-		total += account.remaining;
-		if (account.remaining > 0) slope -= accountRate;
+		const { share } = account;
+		total += account.remaining * share;
+		if (account.remaining > 0) slope -= accountRate * share;
 
 		let remaining = account.remaining;
 		let cursor = now;
@@ -225,7 +263,7 @@ function project(accounts: readonly PoolAccount[], now: number, hours: number, m
 				const event: ProjectionEvent = {
 					at: remaining > 0 ? cursor + Math.ceil(remaining / accountRate) : cursor,
 					refill: 0,
-					slope: remaining > 0 ? accountRate : 0,
+					slope: remaining > 0 ? accountRate * share : 0,
 					empty: emptyRecorded ? null : account.name,
 				};
 				emptyRecorded = true;
@@ -235,7 +273,12 @@ function project(accounts: readonly PoolAccount[], now: number, hours: number, m
 				remaining -= accountRate * (next - cursor);
 			}
 			if (next === reset) {
-				events.push({ at: reset, refill: 100 - remaining, slope: remaining === 0 ? -accountRate : 0, empty: null });
+				events.push({
+					at: reset,
+					refill: (100 - remaining) * share,
+					slope: remaining === 0 ? -accountRate * share : 0,
+					empty: null,
+				});
 				remaining = 100;
 				reset += period;
 			}

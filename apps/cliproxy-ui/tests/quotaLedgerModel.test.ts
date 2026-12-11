@@ -4,7 +4,7 @@ import {
   averageQuotaRemaining,
   buildLedgerCredential,
   buildLedgerRollup,
-  type LedgerCredential,
+  type WeightedLedgerCredential,
 } from '@/features/quota/ledgerModel';
 
 const t = ((key: string) => key) as unknown as TFunction;
@@ -40,8 +40,12 @@ describe('buildLedgerCredential', () => {
 });
 
 describe('buildLedgerRollup', () => {
-  const credential = (limits: [string, number | null, number | null][]): LedgerCredential => ({
+  const credential = (
+    limits: [string, number | null, number | null][],
+    weight = 1
+  ): WeightedLedgerCredential => ({
     plan: null,
+    weight,
     limits: limits.map(([key, remaining, resetAtMs]) => ({
       key,
       label: key,
@@ -73,9 +77,27 @@ describe('buildLedgerRollup', () => {
     expect(rollup.primary?.key).toBe('session');
     expect(rollup.primary?.total).toBe(130);
     expect(rollup.primary?.capacity).toBe(200);
+    expect(rollup.primary?.reporting).toBe(2);
     expect(rollup.primary?.segments).toEqual([90, 40]);
     expect(rollup.primary?.nextResetAtMs).toBe(hours(2));
     expect(rollup.secondary.map((limit) => limit.key)).toEqual(['weekly', 'model']);
+  });
+
+  test('weights credentials by their share of the largest weight', () => {
+    const rollup = buildLedgerRollup(
+      'codex',
+      [
+        credential([['weekly', 0, hours(30)]], 20),
+        credential([['weekly', 99, hours(100)]]),
+        credential([['weekly', 100, hours(100)]], 0),
+      ],
+      3,
+      now
+    );
+    expect(rollup.primary).toMatchObject({ capacity: 105, reporting: 3 });
+    expect(rollup.primary?.total).toBeCloseTo(4.95, 10);
+    expect(averageQuotaRemaining(rollup.primary ?? { total: 0, capacity: 0 })).toBe(4.7);
+    expect(rollup.primary?.segments).toEqual([0, 99, 100]);
   });
 
   test('full limits and past instants do not count as a pending reset', () => {

@@ -35,6 +35,39 @@ describe("quota statistics model", () => {
 		expect(pool?.projection.refills[0]).toEqual({ at: now + 24 * HOUR_MS, value: 100 });
 	});
 
+	test("accounts count in proportion to their weight, relative to the largest", () => {
+		const samples = [
+			sample({ account: "pro", at: now - HOUR_MS, remaining: 10 }),
+			sample({ account: "pro", at: now, remaining: 0 }),
+			sample({ account: "plus", at: now - HOUR_MS, remaining: 100 }),
+			sample({ account: "plus", at: now, remaining: 99 }),
+		];
+		const [pool] = pools(samples, now, 3, 1, new Map([["pro", 20]]));
+		expect(pool).toMatchObject({ accountCount: 2, capacity: 105 });
+		expect(pool?.burn).toBeCloseTo(10.05, 10);
+		expect(pool?.remaining).toBeCloseTo(4.95, 10);
+		expect(pool?.drain).toBeCloseTo(10.05 / 1.05, 10);
+		expect(pool?.accounts.map(({ name, weight, share }) => ({ name, weight, share }))).toEqual([
+			{ name: "codex:plus", weight: 1, share: 0.05 },
+			{ name: "codex:pro", weight: 20, share: 1 },
+		]);
+		expect(pool?.points.map((point) => point.value)).toEqual([15, expect.closeTo(4.95, 10)]);
+		expect(pool?.projection.points[0]).toEqual({ at: now, value: expect.closeTo(4.95, 10) });
+		// Pro refills its whole 100; Plus, down to 75 after 24 hours at 1%/h, refills 25 of its own percent.
+		expect(pool?.projection.refills[0]).toEqual({ at: now + 24 * HOUR_MS, value: expect.closeTo(100 + 25 * 0.05, 10) });
+	});
+
+	test("an account weighted 0 is not routed, so it is left out of the pool", () => {
+		const [pool] = pools(
+			[sample({ account: "1", remaining: 40 }), sample({ account: "2", remaining: 70 })],
+			now,
+			3,
+			1,
+			new Map([["2", 0]]),
+		);
+		expect(pool).toMatchObject({ accountCount: 1, capacity: 100, remaining: 40 });
+	});
+
 	test("an account with no sample inside the rate window is left out of the pool", () => {
 		const [pool] = pools(
 			[

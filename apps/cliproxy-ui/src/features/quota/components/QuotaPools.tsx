@@ -73,10 +73,10 @@ export function QuotaPools(props: QuotaPoolsProps) {
               title={t(`quota_management.pool_${value}_hint`, {
                 defaultValue:
                   value === 'remaining'
-                    ? 'Sum of remaining account percentages'
+                    ? 'Remaining account percentages, each weighted by its size'
                     : value === 'drain'
                       ? 'Percentage of the whole pool consumed per hour'
-                      : 'Account percentage points consumed per hour',
+                      : 'Weighted account percentage points consumed per hour',
               })}
             >
               {t(`quota_management.pool_${value}`, {
@@ -167,6 +167,7 @@ export function QuotaPools(props: QuotaPoolsProps) {
                 ? props.displayNameFor(entry)
                 : `${getTypeLabel(t, provider)} ${index + 1}`,
               anchorMs: account.resetAt,
+              share: account.share ?? 1,
             };
           });
           return (
@@ -208,7 +209,7 @@ function PoolCard({
   resolvedTheme,
 }: QuotaPoolsProps & {
   provider: QuotaProviderType;
-  lanes: { name: string; displayName: string; anchorMs: number | null }[];
+  lanes: { name: string; displayName: string; anchorMs: number | null; share: number }[];
   history: PoolHistory;
   pool?: QuotaStatsPool;
   configuredCount: number;
@@ -238,12 +239,14 @@ function PoolCard({
         ? []
         : recorded.flatMap((point) => {
             if (!lanes.length) return [];
-            const atRates = lanes.map((lane) =>
-              consumptionRate(history[lane.name] ?? [], point.at, hours)
-            );
+            const atRates = lanes.map((lane) => {
+              const rate = consumptionRate(history[lane.name] ?? [], point.at, hours);
+              return rate === null ? null : rate * lane.share;
+            });
             if (atRates.some((rate) => rate === null)) return [];
             const total = atRates.reduce<number>((sum, rate) => sum + rate!, 0);
-            return [{ at: point.at, value: metric === 'drain' ? total / lanes.length : total }];
+            const shares = lanes.reduce((sum, lane) => sum + lane.share, 0);
+            return [{ at: point.at, value: metric === 'drain' ? total / shares : total }];
           }),
     [recorded, lanes, history, hours, metric]
   );

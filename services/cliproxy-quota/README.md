@@ -78,6 +78,13 @@ window (7d over 5h). A pool counts only accounts with a sample inside the last
 `rateHours`; if none has one, it reports them all. Accounts are identified by their
 CLIProxyAPI `auth_index`, read from `GET /v8/management/credentials`.
 
+Unlike CLIProxyAPI, a pool weighs each account by its credential `weight`
+(default 1; 0 leaves it out), relative to the pool's largest weight, so
+weights should match plan sizes. A Pro account weighted 20 and a Plus account
+weighted 1 make a 105% pool, not 200%. `capacity`, `remaining`, `burn`,
+`points` and the projection are in percent of the largest account, `drain` is
+in percent of `capacity`, and each account reports its `weight` and `share`.
+
 Requests forward their `Authorization` header to that management endpoint,
 so the management key is checked by CLIProxyAPI itself and its 401, 403 or
 404 is returned unchanged. Calls to the management API and Prometheus time out

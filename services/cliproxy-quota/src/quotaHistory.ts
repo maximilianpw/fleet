@@ -1,5 +1,5 @@
 import { DEFAULT_REQUEST_TIMEOUT_MS, requestSignal, type Fetch } from "./credentials.ts";
-import { history, pools, selectWindows, windowPeriodHours, type Sample } from "./quotaStats.ts";
+import { DEFAULT_WEIGHT, history, pools, selectWindows, windowPeriodHours, type Sample } from "./quotaStats.ts";
 
 export const QUOTA_HISTORY_PATH = /^\/observability\/quota\/(history|pools)$/;
 
@@ -60,12 +60,28 @@ function parseQuery(url: URL, now: number) {
 	return { from, to, rateHours, usageMultiplier, provider, account: url.searchParams.get("account") || null };
 }
 
-async function authIndexByFile(
+interface CredentialInventory {
+	/** Auth index by auth-file name without `.json`, the `account` label Prometheus records. */
+	authIndexes: Map<string, string>;
+	/** Scheduling weight by auth index. */
+	weights: Map<string, number>;
+}
+
+const MAX_WEIGHT = 1_000_000;
+
+/** CLIProxyAPI's reading of a credential `weight`: an integer, at most 0 meaning unrouted. */
+function credentialWeight(value: unknown): number {
+	const parsed = typeof value === "string" && /^[+-]?\d+$/.test(value.trim()) ? Number(value) : value;
+	if (typeof parsed !== "number" || !Number.isSafeInteger(parsed) || parsed > MAX_WEIGHT) return DEFAULT_WEIGHT;
+	return Math.max(0, parsed);
+}
+
+async function credentialInventory(
 	fetchImplementation: Fetch,
 	managementUrl: string,
 	request: Request,
 	signal: AbortSignal,
-): Promise<Map<string, string>> {
+): Promise<CredentialInventory> {
 	const headers: Record<string, string> = {};
 	const authorization = request.headers.get("authorization");
 	if (authorization !== null) headers.authorization = authorization;
@@ -79,16 +95,17 @@ async function authIndexByFile(
 	if (!response.ok) throw new HttpError(502, "credential inventory unavailable");
 	const body: unknown = await response.json();
 	const files = typeof body === "object" && body !== null && "files" in body ? body.files : null;
-	const accounts = new Map<string, string>();
-	if (!Array.isArray(files)) return accounts;
+	const inventory: CredentialInventory = { authIndexes: new Map(), weights: new Map() };
+	if (!Array.isArray(files)) return inventory;
 	for (const file of files) {
 		if (typeof file !== "object" || file === null) continue;
-		const { name, auth_index: authIndex } = file as Record<string, unknown>;
+		const { name, auth_index: authIndex, weight } = file as Record<string, unknown>;
 		if (typeof name === "string" && (typeof authIndex === "string" || typeof authIndex === "number")) {
-			accounts.set(name.replace(/\.json$/, ""), String(authIndex));
+			inventory.authIndexes.set(name.replace(/\.json$/, ""), String(authIndex));
+			if (weight !== undefined) inventory.weights.set(String(authIndex), credentialWeight(weight));
 		}
 	}
-	return accounts;
+	return inventory;
 }
 
 async function querySeries(
@@ -158,7 +175,12 @@ export function createQuotaHistoryHandler(
 		try {
 			const query = parseQuery(new URL(request.url), now());
 			const signal = requestSignal(request.signal, options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
-			const authIndexes = await authIndexByFile(fetchImplementation, options.managementUrl, request, signal);
+			const { authIndexes, weights } = await credentialInventory(
+				fetchImplementation,
+				options.managementUrl,
+				request,
+				signal,
+			);
 			const [used, resets] = await Promise.all(
 				["cliproxy_quota_used_percent", "cliproxy_quota_reset_timestamp_seconds"].map((metric) =>
 					querySeries(fetchImplementation, options.prometheusUrl, metric, query, signal),
@@ -172,7 +194,7 @@ export function createQuotaHistoryHandler(
 			);
 			const { from, to, rateHours, usageMultiplier } = query;
 			return kind === "pools"
-				? json(200, { from, to, rateHours, usageMultiplier, pools: pools(samples, to, rateHours, usageMultiplier) })
+				? json(200, { from, to, rateHours, usageMultiplier, pools: pools(samples, to, rateHours, usageMultiplier, weights) })
 				: json(200, { from, to, history: history(samples) });
 		} catch (error) {
 			if (error instanceof HttpError) return json(error.status, { error: error.message });

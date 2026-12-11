@@ -80,7 +80,7 @@ function SummaryCell({
         </span>
         <span className={styles.capacity}>
           {t('quota_management.summary_average', {
-            reported: primary ? primary.capacity / 100 : 0,
+            reported: primary?.reporting ?? 0,
             total: rollup.credentialCount,
           })}
         </span>
@@ -113,7 +113,7 @@ function SummaryCell({
                 <span
                   className={styles.secondaryValue}
                   title={t('quota_management.summary_average', {
-                    reported: limit.capacity / 100,
+                    reported: limit.reporting,
                     total: rollup.credentialCount,
                   })}
                 >

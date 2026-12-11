@@ -27,6 +27,8 @@ export type QuotaStatsPool = {
     window: string;
     periodHours: number | null;
     burn: number | null;
+    /** Size relative to the pool's largest account; absent from backends that count every account as 1. */
+    share?: number;
   }[];
   projection: {
     available: boolean;
