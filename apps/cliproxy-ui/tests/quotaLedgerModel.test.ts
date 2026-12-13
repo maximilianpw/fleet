@@ -100,6 +100,30 @@ describe('buildLedgerRollup', () => {
     expect(rollup.primary?.segments).toEqual([0, 99, 100]);
   });
 
+  test('unrouted credentials cannot supply a headline or earlier reset', () => {
+    const off = credential(
+      [
+        ['weekly', 83, hours(1)],
+        ['model', 0, hours(2)],
+      ],
+      0
+    );
+    const onlyOff = buildLedgerRollup('codex', [off], 1, now);
+    expect(onlyOff.primary).toBeNull();
+    expect(onlyOff.secondary).toEqual([]);
+
+    const on = credential([['weekly', 40, hours(3)]], 1);
+    const mixed = buildLedgerRollup('codex', [on, off], 2, now);
+    expect(mixed.primary).toMatchObject({
+      key: 'weekly',
+      total: 40,
+      capacity: 100,
+      segments: [40, 83],
+      reporting: 2,
+      nextResetAtMs: hours(3),
+    });
+  });
+
   test('full limits and past instants do not count as a pending reset', () => {
     const rollup = buildLedgerRollup(
       'codex',

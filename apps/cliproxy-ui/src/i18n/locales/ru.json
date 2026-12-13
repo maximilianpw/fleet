@@ -1599,6 +1599,7 @@
     "summary_credentials_few": "{{count}} учётные записи",
     "summary_credentials_many": "{{count}} учётных записей",
     "summary_credentials_other": "{{count}} учётных записей",
+    "summary_unrouted": "Нет учётных данных для маршрутизации",
     "summary_average": "В среднем осталось · данные {{reported}}/{{total}}",
     "summary_average_value": "В среднем {{value}}%",
     "provider_filter": "Фильтр по провайдеру",

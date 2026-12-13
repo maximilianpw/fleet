@@ -1594,6 +1594,7 @@
     "summary_label": "Quota by provider",
     "summary_credentials_one": "{{count}} credential",
     "summary_credentials_other": "{{count}} credentials",
+    "summary_unrouted": "No routed credentials",
     "summary_average": "Average remaining · {{reported}}/{{total}} reported",
     "summary_average_value": "{{value}}% avg",
     "provider_filter": "Filter by provider",

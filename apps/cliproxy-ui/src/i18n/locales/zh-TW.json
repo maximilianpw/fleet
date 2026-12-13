@@ -1617,6 +1617,7 @@
     "view_cards": "卡片",
     "summary_label": "依提供者彙總額度",
     "summary_credentials_other": "{{count}} 個憑證",
+    "summary_unrouted": "沒有參與路由的憑證",
     "summary_average": "平均剩餘 · {{reported}}/{{total}} 已回報",
     "summary_average_value": "平均 {{value}}%",
     "provider_filter": "依供應商篩選",

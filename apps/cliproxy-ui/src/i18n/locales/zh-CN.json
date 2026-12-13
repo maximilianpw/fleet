@@ -1591,6 +1591,7 @@
     "view_cards": "卡片",
     "summary_label": "按提供商汇总额度",
     "summary_credentials_other": "{{count}} 个凭证",
+    "summary_unrouted": "没有参与路由的凭据",
     "summary_average": "平均剩余 · {{reported}}/{{total}} 已报告",
     "summary_average_value": "平均 {{value}}%",
     "provider_filter": "按提供商筛选",

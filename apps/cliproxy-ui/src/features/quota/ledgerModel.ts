@@ -212,6 +212,7 @@ export function averageQuotaRemaining(
 export interface LedgerRollup {
   provider: QuotaProviderType;
   credentialCount: number;
+  routedCount: number;
   loadedCount: number;
   /** The tightest limit (lowest share remaining) — the headline of the summary cell. */
   primary: LedgerRollupLimit | null;
@@ -240,7 +241,7 @@ export function buildLedgerRollup(
 ): LedgerRollup {
   const largest = Math.max(0, ...credentials.map((credential) => credential.weight));
   const shareOf = (index: number) =>
-    largest > 0 ? Math.max(0, credentials[index].weight) / largest : 1;
+    largest > 0 ? Math.max(0, credentials[index].weight) / largest : 0;
   // Map iteration keeps first-seen order, which is the provider's own row order.
   const byKey = new Map<string, { label: string; values: (number | null)[]; resets: number[] }>();
 
@@ -253,6 +254,7 @@ export function buildLedgerRollup(
       }
       bucket.values[index] = limit.remaining;
       if (
+        shareOf(index) > 0 &&
         limit.resetAtMs !== null &&
         limit.resetAtMs > now &&
         limit.remaining !== null &&
@@ -278,12 +280,16 @@ export function buildLedgerRollup(
     };
   });
 
-  const maxReporting = Math.max(0, ...limits.map((limit) => limit.reporting));
+  // Keep the individual segments visible. Only routed accounts decide
+  // which window represents the pool and when it next refills.
+  const routedReports = (limit: LedgerRollupLimit) =>
+    limit.segments.filter((value, i) => value !== null && shareOf(i) > 0).length;
+  const maxReporting = Math.max(0, ...limits.map(routedReports));
   const share = (limit: LedgerRollupLimit) =>
     limit.capacity > 0 ? limit.total / limit.capacity : Number.POSITIVE_INFINITY;
   const primary =
     limits
-      .filter((limit) => limit.reporting === maxReporting && limit.capacity > 0)
+      .filter((limit) => routedReports(limit) === maxReporting && limit.capacity > 0)
       .reduce<LedgerRollupLimit | null>(
         (best, limit) => (best === null || share(limit) < share(best) ? limit : best),
         null
@@ -292,6 +298,7 @@ export function buildLedgerRollup(
   return {
     provider,
     credentialCount: credentials.length,
+    routedCount: credentials.filter((credential) => credential.weight > 0).length,
     loadedCount,
     primary,
     secondary: limits.filter((limit) => limit !== primary && limit.capacity > 0),

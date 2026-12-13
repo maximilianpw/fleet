@@ -48,7 +48,7 @@
       x86_64-linux = {
         os = "linux";
         cpu = "x64";
-        hash = "sha256-nWSkmranFOHxG2CvZyaCfpwAFXau/Tu6SEf08K1PPxY=";
+        hash = "sha256-q0wTcVB+6SWD7F4IhuPI5INp52QnKHRBxPXQCDyoVU0=";
       };
       aarch64-darwin = {
         os = "darwin";

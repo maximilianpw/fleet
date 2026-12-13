@@ -135,8 +135,10 @@ On a remote host, a 404 means no credential on the server and is reported as
 `unavailable`.
 
 `cliproxyapi-util quota --json` prints `version: 1`. Each family has
-`usedPercent` (its most-used window) and `windows`, the `/quota/v1` windows
-with labels and reset times; `windows` is empty when the family is
+`usedPercent` for the selected account's most-used window, `windows` from
+`/quota/v1`, and `fetchedAtMs` for the oldest sample in milliseconds since
+the Unix epoch (null without data). The text report shows that age in
+minutes. Use the weighted ledger for pool capacity. `windows` is empty when the family is
 `unavailable` without credentials or `unknown`:
 
 ```json
@@ -150,6 +152,7 @@ with labels and reset times; `windows` is empty when the family is
       { "label": "5h", "usedPercent": 10, "resetAtMs": 1788454137000 },
       { "label": "7d", "usedPercent": 42, "resetAtMs": 1788454137000 }
     ],
+    "fetchedAtMs": 1788450000000,
     "readyAccounts": 1,
     "totalAccounts": 2
   }]

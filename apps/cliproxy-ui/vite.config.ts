@@ -15,7 +15,7 @@ function getVersion(): string {
 
   // 2. Fall back to package.json version
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8'));
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, 'package.json'), 'utf8'));
     if (pkg.version && pkg.version !== '0.0.0') {
       return pkg.version;
     }
@@ -26,7 +26,7 @@ function getVersion(): string {
   // 3. Development builds: identify the checkout so the System page is not just "dev"
   try {
     const rev = execSync('git rev-parse --short HEAD', {
-      cwd: __dirname,
+      cwd: import.meta.dirname,
       stdio: ['ignore', 'pipe', 'ignore'],
     })
       .toString()
@@ -54,7 +54,7 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, './src'),
+      '@': path.resolve(import.meta.dirname, './src'),
     },
   },
   css: {

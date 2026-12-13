@@ -50,6 +50,12 @@ function SummaryCell({
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const { primary, secondary } = rollup;
+  const noRoutes = rollup.routedCount === 0;
+  const missingLabel = noRoutes
+    ? t('quota_management.summary_unrouted')
+    : rollup.loadedCount === 0
+      ? t('quota_management.summary_not_loaded')
+      : t('quota_management.ledger_no_limits');
   const visibleSecondary = expanded ? secondary : secondary.slice(0, 1);
   const segments = primary?.segments ?? Array<null>(rollup.credentialCount).fill(null);
 
@@ -67,22 +73,18 @@ function SummaryCell({
         </span>
       </header>
 
-      <div className={styles.label}>
-        {primary?.label ??
-          (rollup.loadedCount === 0
-            ? t('quota_management.summary_not_loaded')
-            : t('quota_management.ledger_no_limits'))}
-      </div>
+      <div className={styles.label}>{primary?.label ?? missingLabel}</div>
 
       <div className={styles.figure}>
         <span className={styles.value}>
           {primary ? `${averageQuotaRemaining(primary)}%` : '--'}
         </span>
         <span className={styles.capacity}>
-          {t('quota_management.summary_average', {
-            reported: primary?.reporting ?? 0,
-            total: rollup.credentialCount,
-          })}
+          {!noRoutes &&
+            t('quota_management.summary_average', {
+              reported: primary?.reporting ?? 0,
+              total: rollup.credentialCount,
+            })}
         </span>
       </div>
 

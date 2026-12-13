@@ -170,17 +170,17 @@ describe("quota report", () => {
 		expect(report).toEqual({
 			version: 1,
 			families: [
-				{ family: "codex", status: "available", usedPercent: 12.5, windows: codexWindows, readyAccounts: 1, totalAccounts: 2 },
-				{ family: "claude", status: "unknown", usedPercent: null, windows: [], readyAccounts: 0, totalAccounts: 0 },
-				{ family: "grok", status: "unavailable", usedPercent: 100, windows: [grokWeek], readyAccounts: 0, totalAccounts: 1 },
+				{ family: "codex", status: "available", usedPercent: 12.5, windows: codexWindows, readyAccounts: 1, totalAccounts: 2, fetchedAtMs: 123 },
+				{ family: "claude", status: "unknown", usedPercent: null, windows: [], readyAccounts: 0, totalAccounts: 0, fetchedAtMs: null },
+				{ family: "grok", status: "unavailable", usedPercent: 100, windows: [grokWeek], readyAccounts: 0, totalAccounts: 1, fetchedAtMs: 0 },
 			],
 		});
-		expect(formatQuotaReport(report)).toBe(
+		expect(formatQuotaReport(report, 900_000)).toBe(
 			[
-				"family  status       usage  accounts",
-				"codex   available    12.5%  1/2",
-				"claude  unknown      -      -",
-				"grok    unavailable  100%   0/1",
+				"family  status       account usage  ready  oldest sample",
+				"codex   available    12.5%          1/2    14m",
+				"claude  unknown      -              -      -",
+				"grok    unavailable  100%           0/1    15m",
 			].join("\n"),
 		);
 	});

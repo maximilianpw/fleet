@@ -17,6 +17,7 @@ export interface QuotaReportEntry {
 	windows: QuotaWindow[];
 	readyAccounts: number;
 	totalAccounts: number;
+	fetchedAtMs: number | null;
 }
 
 export interface QuotaReport {
@@ -32,7 +33,7 @@ const ROUTE_FAMILIES: readonly { family: RouteFamily; provider: QuotaProvider }[
 
 function entry(family: RouteFamily, quota: ProviderQuota | null): QuotaReportEntry {
 	if (quota === null) {
-		return { family, status: "unavailable", usedPercent: null, windows: [], readyAccounts: 0, totalAccounts: 0 };
+		return { family, status: "unavailable", usedPercent: null, windows: [], readyAccounts: 0, totalAccounts: 0, fetchedAtMs: null };
 	}
 	return {
 		family,
@@ -41,6 +42,7 @@ function entry(family: RouteFamily, quota: ProviderQuota | null): QuotaReportEnt
 		windows: quota.windows,
 		readyAccounts: quota.readyAccounts,
 		totalAccounts: quota.totalAccounts,
+		fetchedAtMs: quota.fetchedAtMs,
 	};
 }
 
@@ -50,7 +52,7 @@ export async function getQuotaReport(client: QuotaClient): Promise<QuotaReport> 
 			try {
 				return entry(family, await client.getQuota(provider));
 			} catch {
-				return { family, status: "unknown", usedPercent: null, windows: [], readyAccounts: 0, totalAccounts: 0 };
+				return { family, status: "unknown", usedPercent: null, windows: [], readyAccounts: 0, totalAccounts: 0, fetchedAtMs: null };
 			}
 		}),
 	);
@@ -66,14 +68,15 @@ function accountsText(entry: QuotaReportEntry): string {
 	return entry.totalAccounts === 0 ? "-" : `${entry.readyAccounts}/${entry.totalAccounts}`;
 }
 
-export function formatQuotaReport(report: QuotaReport): string {
+export function formatQuotaReport(report: QuotaReport, now = Date.now()): string {
 	const rows = [
-		["family", "status", "usage", "accounts"],
+		["family", "status", "account usage", "ready", "oldest sample"],
 		...report.families.map((entry) => [
 			entry.family,
 			entry.status,
 			percentageText(entry.usedPercent),
 			accountsText(entry),
+			entry.fetchedAtMs === null ? "-" : `${Math.max(0, Math.floor((now - entry.fetchedAtMs) / 60_000))}m`,
 		]),
 	];
 	const widths = rows[0]?.map((_, column) => Math.max(...rows.map((row) => row[column]?.length ?? 0))) ?? [];
