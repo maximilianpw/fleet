@@ -12,7 +12,7 @@ fleet hook set --state running|needs-input|done|idle [--agent NAME]
                [--task TEXT] [--request TEXT] [--message TEXT]
                [--session-id ID] [--transcript PATH] [--resume-command CMD]
                [--cwd DIR] [--from-hook-json]
-fleet hook clear [--session-id ID] [--from-hook-json]
+fleet hook clear [--agent NAME] [--session-id ID] [--from-hook-json]
 ```
 
 `fleet hook` is generic. The hook configuration decides which agent event
@@ -20,14 +20,17 @@ means which state. With `--from-hook-json`, Fleet fills unset fields from the
 JSON payload on stdin. It reads `session_id`, `transcript_path`, `cwd`,
 `prompt` (the task when running), `message` or `tool_name` (the request when
 needs-input), and `last_assistant_message` (the message when done or idle).
-Claude Code and Codex both send these fields. Unknown or malformed payloads
-are ignored.
+Claude Code and Codex both send these fields. Set ignores unknown or malformed payload fields. A clear with
+`--from-hook-json` needs a session ID from the flags or payload. All supplied
+identities must match. Ambiguous clears fail and leave the records intact.
 
 Inside tmux, a record is keyed by `$TMUX_PANE`, and Fleet asks tmux for the
 session name and the server's PID. tmux reuses pane ids after a server
 restart, so a record belongs to a pane only while both match.
 Listings report the session the pane is in now, so a renamed session shows
-under its new name. Outside tmux, the session id is the key. Text fields are
+under its new name. Outside tmux, the agent name and losslessly encoded session ID form the
+key. Supply the same `--agent` on each event. Fleet can match a partial update
+to a single existing session. Updates and clears share a file lock. Text fields are
 stored on one line without control characters. Records live in
 `$XDG_STATE_HOME/fleet/agents/` (default `~/.local/state/fleet/agents/`).
 
@@ -50,7 +53,7 @@ In `~/.claude/settings.json`, merged into any existing `hooks`:
     "PermissionRequest": [{"hooks": [{"type": "command", "timeout": 5, "command": "fleet hook set --state needs-input --agent claude --from-hook-json || true"}]}],
     "Notification": [{"matcher": "permission_prompt|elicitation_dialog", "hooks": [{"type": "command", "timeout": 5, "command": "fleet hook set --state needs-input --agent claude --from-hook-json || true"}]}],
     "Stop": [{"hooks": [{"type": "command", "timeout": 5, "command": "fleet hook set --state done --agent claude --from-hook-json || true"}]}],
-    "SessionEnd": [{"hooks": [{"type": "command", "timeout": 5, "command": "fleet hook clear --from-hook-json || true"}]}]
+    "SessionEnd": [{"hooks": [{"type": "command", "timeout": 5, "command": "fleet hook clear --agent claude --from-hook-json || true"}]}]
   }
 }
 ```
@@ -120,13 +123,15 @@ Then it:
    built-in forms accept only session ids made of letters, digits, `_`, `.`,
    and `-`. A recorded `--resume-command` runs on TARGET as written, so only
    move between hosts you trust;
-4. re-reads the source agent's state and ends SESSION on HOST, unless
-   `--keep`. If the source agent reported again after its transcript was
-   copied, is still running or waiting (a `--force` move), or its pane is
-   no longer in SESSION, both sessions are left running and `fleet move` exits
-   3, so nothing typed there is lost.
+4. unless `--keep` was given, rechecks that the same agent is the only
+   live report in SESSION, has stayed idle or done and has an unchanged
+   record. Fleet checks the server PID, session and pane against tmux across
+   all windows. Only a sole matching pane is closed. Missing, busy, changed
+   or shared sources cause exit 3 after target startup. A new split after
+   the final check survives because Fleet targets the pane by ID.
 
-If any step fails, the source session keeps running.
+The check and close are separate operations. Use `--keep` if work could
+resume in the original pane during the move.
 
 Exit status: 0 the session moved (or the source was kept with `--keep`);
 1 the move was refused or failed and the source is untouched; 2 invalid

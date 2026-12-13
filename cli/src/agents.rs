@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -40,7 +40,7 @@ usage:
                  [--task TEXT] [--request TEXT] [--message TEXT]
                  [--session-id ID] [--transcript PATH] [--resume-command CMD]
                  [--cwd DIR] [--from-hook-json]
-  fleet hook clear [--session-id ID] [--from-hook-json]
+  fleet hook clear [--agent NAME] [--session-id ID] [--from-hook-json]
 
 --from-hook-json reads session_id, transcript_path, cwd, prompt, message,
 tool_name, and last_assistant_message from a Claude Code or Codex hook payload
@@ -113,6 +113,8 @@ pub struct AgentRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_server: Option<u32>,
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
 }
 
 impl AgentRecord {
@@ -196,6 +198,7 @@ pub enum HookCommand {
         fields: HookFields,
     },
     Clear {
+        agent: Option<String>,
         session_id: Option<String>,
     },
 }
@@ -256,6 +259,7 @@ pub fn parse_hook_args(args: &[String]) -> Result<ParsedHook, AgentError> {
             fields,
         },
         "clear" => HookCommand::Clear {
+            agent: fields.agent,
             session_id: fields.session_id,
         },
         _ => return Err(AgentError::Usage),
@@ -332,13 +336,26 @@ pub fn run_hook(parsed: ParsedHook, env: &AgentEnv) -> Result<(), AgentError> {
             )?;
             Ok(())
         }
-        HookCommand::Clear { mut session_id } => {
+        HookCommand::Clear {
+            agent,
+            mut session_id,
+        } => {
             if let Some(payload) = &payload {
                 let mut fields = HookFields::default();
                 merge_hook_payload(&mut fields, None, payload);
                 fill(&mut session_id, fields.session_id);
+                if session_id.is_none() {
+                    return Err(AgentError::BadArgument(
+                        "missing hook session_id for clear".into(),
+                    ));
+                }
             }
-            clear_records(&dir, env.tmux_pane.as_deref(), session_id.as_deref())
+            clear_matching(
+                &dir,
+                env.tmux_pane.as_deref(),
+                session_id.as_deref(),
+                agent.as_deref(),
+            )
         }
     }
 }
@@ -353,11 +370,43 @@ pub fn set_record(
     tmux_server: Option<u32>,
     now: u64,
 ) -> Result<AgentRecord, AgentError> {
-    let key = record_key(tmux_pane, fields.session_id.as_deref())?;
-    let previous = read_record(&dir.join(format!("{key}.json"))).filter(|old| {
-        !both_known_and_differ(old.session_id.as_ref(), fields.session_id.as_ref())
-            && !both_known_and_differ(old.tmux_server, tmux_server)
-    });
+    let _guard = lock_records(dir)?;
+    // Resolve a partial update to exactly one existing non-tmux identity,
+    // including legacy keys. Never merge different named producers.
+    let mut fields = fields;
+    let mut prior = None;
+    if let (None, Some(id)) = (tmux_pane, fields.session_id.as_deref()) {
+        for (path, old) in read_dir_records(dir)? {
+            if old.tmux_pane.is_none()
+                && old.session_id.as_deref() == Some(id)
+                && fields.agent.as_ref().is_none_or(|a| a == &old.agent)
+            {
+                if prior.is_some() {
+                    return Err(AgentError::BadArgument(
+                        "ambiguous session, specify --agent".into(),
+                    ));
+                }
+                prior = Some((path, old));
+            }
+        }
+        if let Some((_, old)) = &prior {
+            fields.agent = Some(old.agent.clone());
+        }
+    }
+    let key = record_key(
+        tmux_pane,
+        fields.session_id.as_deref(),
+        fields.agent.as_deref(),
+    )?;
+    let path = dir.join(format!("{key}.json"));
+    let previous = prior
+        .as_ref()
+        .map(|(_, old)| old.clone())
+        .or_else(|| read_record(&path))
+        .filter(|old| {
+            !both_known_and_differ(old.session_id.as_ref(), fields.session_id.as_ref())
+                && !both_known_and_differ(old.tmux_server, tmux_server)
+        });
     let keep = |new: Option<String>, old: Option<&String>| new.or_else(|| old.cloned());
     let old = previous.as_ref();
     let record = AgentRecord {
@@ -398,26 +447,77 @@ pub fn set_record(
         tmux_pane: tmux_pane.map(str::to_string),
         tmux_server: tmux_server.or_else(|| old.and_then(|r| r.tmux_server)),
         updated_at: now,
+        revision: Some(old.and_then(|r| r.revision).unwrap_or(0).wrapping_add(1)),
     };
     write_record(dir, &record)?;
+    if let Some((old, _)) = prior {
+        if old != path {
+            remove(&old)?;
+        }
+    }
     Ok(record)
 }
 
-/// Remove this pane's record and every record with `session_id`.
+// Serialize read/modify/rename with clear and stale-record collection.
+fn lock_records(dir: &Path) -> Result<fs::File, AgentError> {
+    let io_err = |source| AgentError::Io {
+        path: dir.into(),
+        source,
+    };
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(dir)
+        .map_err(io_err)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io_err)?;
+    let file = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".lock"))
+        .map_err(io_err)?;
+    file.lock().map_err(io_err)?;
+    Ok(file)
+}
+
+/// Every supplied identity must match. A delayed SessionEnd can arrive after pane reuse.
 pub fn clear_records(
     dir: &Path,
     tmux_pane: Option<&str>,
     session_id: Option<&str>,
 ) -> Result<(), AgentError> {
+    clear_matching(dir, tmux_pane, session_id, None)
+}
+
+fn clear_matching(
+    dir: &Path,
+    tmux_pane: Option<&str>,
+    session_id: Option<&str>,
+    agent: Option<&str>,
+) -> Result<(), AgentError> {
     if tmux_pane.is_none() && session_id.is_none() {
         return Err(AgentError::NoIdentity);
     }
-    for (path, record) in read_dir_records(dir)? {
-        let pane_match = tmux_pane.is_some() && record.tmux_pane.as_deref() == tmux_pane;
-        let session_match = session_id.is_some() && record.session_id.as_deref() == session_id;
-        if pane_match || session_match {
-            remove(&path)?;
+    if !dir.try_exists().map_err(|source| AgentError::Io {
+        path: dir.into(),
+        source,
+    })? {
+        return Ok(());
+    }
+    let _guard = lock_records(dir)?;
+    let records = read_dir_records(dir)?;
+    let mut matches = records.iter().filter(|(_, record)| {
+        agent.is_none_or(|a| record.agent == a)
+            && tmux_pane.is_none_or(|pane| record.tmux_pane.as_deref() == Some(pane))
+            && session_id.is_none_or(|id| record.session_id.as_deref() == Some(id))
+    });
+    if let Some((path, _)) = matches.next() {
+        if matches.next().is_some() {
+            return Err(AgentError::BadArgument(
+                "ambiguous session, specify --agent or the original pane".into(),
+            ));
         }
+        remove(path)?;
     }
     Ok(())
 }
@@ -426,25 +526,34 @@ fn both_known_and_differ<T: PartialEq>(old: Option<T>, new: Option<T>) -> bool {
     matches!((old, new), (Some(old), Some(new)) if old != new)
 }
 
-fn record_key(tmux_pane: Option<&str>, session_id: Option<&str>) -> Result<String, AgentError> {
-    let safe = |raw: &str| -> String {
-        raw.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
-    };
+fn record_key(
+    tmux_pane: Option<&str>,
+    session_id: Option<&str>,
+    agent: Option<&str>,
+) -> Result<String, AgentError> {
+    fn encode(raw: &str) -> String {
+        use std::fmt::Write;
+        let mut key = String::new();
+        for b in raw.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                key.push(char::from(b));
+            } else {
+                write!(key, "%{b:02X}").unwrap();
+            }
+        }
+        key
+    }
     if let Some(pane) = tmux_pane.filter(|pane| !pane.is_empty()) {
-        return Ok(format!("pane-{}", safe(pane.trim_start_matches('%'))));
+        return Ok(format!("pane-{}", encode(pane.trim_start_matches('%'))));
     }
-    if let Some(id) = session_id.filter(|id| !id.is_empty()) {
-        return Ok(format!("session-{}", safe(id)));
-    }
-    Err(AgentError::NoIdentity)
+    let id = session_id
+        .filter(|id| !id.is_empty())
+        .ok_or(AgentError::NoIdentity)?;
+    Ok(format!(
+        "session-{}@{}",
+        encode(agent.unwrap_or("agent")),
+        encode(id)
+    ))
 }
 
 /// Collapse whitespace and control characters and cap length, so one huge
@@ -468,8 +577,7 @@ fn write_record(dir: &Path, record: &AgentRecord) -> Result<(), AgentError> {
         let path = path.to_path_buf();
         move |source| AgentError::Io { path, source }
     };
-    fs::create_dir_all(dir).map_err(io_err(dir))?;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+
     let final_path = dir.join(format!("{}.json", record.key));
     let temp = dir.join(format!(".{}.{}.tmp", record.key, std::process::id()));
     let body = serde_json::to_vec_pretty(record).map_err(|error| AgentError::Io {
@@ -627,6 +735,13 @@ pub fn local_agents(
     now: u64,
 ) -> Result<Vec<AgentRecord>, AgentError> {
     let mut out = Vec::new();
+    if !dir.try_exists().map_err(|source| AgentError::Io {
+        path: dir.into(),
+        source,
+    })? {
+        return Ok(out);
+    }
+    let _guard = lock_records(dir)?;
     for (path, mut record) in read_dir_records(dir)? {
         let silent_for = now.saturating_sub(record.updated_at);
         if let Some(pane) = &record.tmux_pane {
@@ -736,7 +851,8 @@ mod tests {
                 .unwrap()
                 .command,
             HookCommand::Clear {
-                session_id: Some(_)
+                session_id: Some(_),
+                ..
             }
         ));
         assert!(parse_hook_args(&args("set")).is_err());
@@ -877,7 +993,7 @@ mod tests {
         let states: Vec<_> = records.iter().map(|r| (r.key.as_str(), r.state)).collect();
         assert!(states.contains(&("pane-1", AgentState::Running)));
         assert!(states.contains(&("pane-2", AgentState::Gone)));
-        assert!(states.contains(&("session-outside-tmux", AgentState::Idle)));
+        assert!(states.contains(&("session-codex@outside-tmux", AgentState::Idle)));
 
         let later = 1_000 + GONE_RETENTION_SECS + 1;
         let records = local_agents(&dir, &PaneSnapshot::NoServer, later).unwrap();
@@ -1037,6 +1153,7 @@ mod tests {
             tmux_pane: None,
             tmux_server: None,
             updated_at: 0,
+            revision: None,
         };
         assert_eq!(
             resume_command(&record).as_deref(),

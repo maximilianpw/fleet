@@ -250,10 +250,14 @@ sleep 2; \
     )
 }
 
-pub fn stop_script(tmux: &str, session: &str) -> String {
+// A second, unreported pane (e.g. an editor) must survive a move. Target
+// only the verified pane even if a split races the inventory check.
+fn stop_script(tmux: &str, session: &str, server: u32, pane: &str) -> String {
     format!(
-        ": fleet-stop; {REMOTE_PATH_SETUP}; {tmux} kill-session -t ={session}",
-        session = sh_quote(session)
+        r#": fleet-stop; {REMOTE_PATH_SETUP}; panes=$({tmux} list-panes -s -t ={session} -F '#{{pid}} #{{pane_id}} #{{session_name}}') || exit 1; [ "$panes" = {expected} ] || {{ echo 'source pane changed or session is shared' >&2; exit 1; }}; {tmux} kill-pane -t {pane}"#,
+        session = sh_quote(session),
+        pane = sh_quote(pane),
+        expected = sh_quote(&format!("{server} {pane} {session}"))
     )
 }
 
@@ -357,22 +361,30 @@ fn source_changed(
     runner: &Runner,
     agent_env: &AgentEnv,
 ) -> Option<String> {
-    let current = match agents_on(source, runner, agent_env) {
-        Ok(agents) => agents.into_iter().find(|agent| agent.key == record.key),
+    let agents = match agents_on(source, runner, agent_env) {
+        Ok(agents) => agents,
         Err(error) => return Some(format!("could not re-check the source agent ({error})")),
     };
-    match current {
-        Some(agent) if agent.tmux_session.as_deref() != Some(session) => Some(format!(
+    let mut live = agents
+        .iter()
+        .filter(|a| a.tmux_session.as_deref() == Some(session) && a.state != AgentState::Gone);
+    let Some(agent) = live.next() else {
+        return Some(format!(
             "the source agent's pane is no longer in session {session}"
-        )),
-        Some(agent) if agent.updated_at != record.updated_at => {
-            Some("the source agent reported activity after its transcript was copied".to_string())
-        }
-        Some(agent) if agent.state.is_busy() => {
-            Some(format!("the source agent is still {}", agent.state.label()))
-        }
-        _ => None,
+        ));
+    };
+    if live.next().is_some() {
+        return Some("another agent joined the source session".into());
     }
+    if agent.state.is_busy() {
+        return Some(format!("the source agent is still {}", agent.state.label()));
+    }
+    if agent != record {
+        return Some(
+            "the source agent changed or reported activity after its transcript was copied".into(),
+        );
+    }
+    None
 }
 
 pub fn run_move(
@@ -691,9 +703,21 @@ pub fn run_move(
         {
             return Err(both_running(reason));
         }
+        let Some((server, pane)) =
+            record
+                .tmux_server
+                .zip(record.tmux_pane.as_deref())
+                .filter(|(pid, pane)| {
+                    *pid > 0 && pane.strip_prefix('%').is_some_and(crate::is_decimal)
+                })
+        else {
+            return Err(both_running(
+                "could not verify the source tmux identity".into(),
+            ));
+        };
         let output = runner.run(
             &source.endpoint,
-            &stop_script(&source.tmux, &request.session),
+            &stop_script(&source.tmux, &request.session, server, pane),
         );
         if !output.success() {
             let detail = printable_lines(output.stderr.trim());
@@ -705,7 +729,7 @@ pub fn run_move(
         }
         if source.is_local {
             if let (Ok(dir), Some(id)) = (agent_env.state_dir(), record.session_id.as_deref()) {
-                let _ = clear_records(&dir, None, Some(id));
+                let _ = clear_records(&dir, Some(pane), Some(id));
             }
         }
     }
@@ -720,6 +744,40 @@ pub fn run_move(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_script_requires_one_exact_pane_in_the_original_server() {
+        for (inventory, expected) in [
+            ("101 %4 main", true),
+            ("101 %4 main\n101 %5 main", false),
+            ("102 %4 main", false),
+            ("101 %4 renamed", false),
+            ("", false),
+        ] {
+            let script = format!(
+                r#"
+                fake_tmux() {{
+                    case "$1" in
+                        list-panes) printf '%s\n' "$INVENTORY" ;;
+                        kill-pane) printf '%s' "$*" ;;
+                        *) exit 99 ;;
+                    esac
+                }}
+                {}"#,
+                stop_script("fake_tmux", "main", 101, "%4")
+            );
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("INVENTORY", inventory)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.success(), expected, "{inventory}: {out:?}");
+            assert_eq!(
+                out.stdout,
+                if expected { "kill-pane -t %4" } else { "" }.as_bytes()
+            );
+        }
+    }
 
     fn record(agent: &str) -> AgentRecord {
         AgentRecord {
@@ -737,6 +795,7 @@ mod tests {
             tmux_session: Some("main".into()),
             tmux_pane: Some("%1".into()),
             tmux_server: None,
+            revision: None,
             updated_at: 0,
         }
     }
@@ -817,7 +876,7 @@ mod tests {
             prep,
             source_repo_script("/Users/dev/app"),
             start_script("tmux", "main", "/home/dev/app", "claude --resume abc"),
-            stop_script("tmux", "main"),
+            stop_script("tmux", "main", 101, "%4"),
             target_home_script(),
         ] {
             assert!(!script.contains('\\'), "{script}");

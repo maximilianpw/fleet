@@ -51,7 +51,7 @@ const TAILNET: &str = r#"{
   }
 }"#;
 
-const WORKBOX_AGENT: &str = r#"[{"version":1,"key":"pane-4","agent":"claude","state":"needs-input","task":"fix the build","request":"permission: Bash","session_id":"abc","transcript":"/home/dev/.claude/projects/-home-dev-src-app/abc.jsonl","cwd":"/home/dev/src/app","tmux_session":"agents","tmux_pane":"%4","updated_at":1}]"#;
+const WORKBOX_AGENT: &str = r#"[{"version":1,"key":"pane-4","agent":"claude","state":"needs-input","task":"fix the build","request":"permission: Bash","session_id":"abc","transcript":"/home/dev/.claude/projects/-home-dev-src-app/abc.jsonl","cwd":"/home/dev/src/app","tmux_session":"agents","tmux_pane":"%4","tmux_server":101,"updated_at":1}]"#;
 
 fn probe(agents: &str) -> String {
     format!(
@@ -1253,4 +1253,57 @@ fn unsafe_values_are_shown_escaped() {
         "{stderr:?}"
     );
     assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+}
+
+#[test]
+fn move_keeps_source_when_ownership_changes() {
+    let done = WORKBOX_AGENT.replace("needs-input", "done");
+    let other = WORKBOX_AGENT
+        .replace("pane-4", "pane-5")
+        .replace("%4", "%5");
+    for response in [
+        "[]".into(),
+        format!("{},{}", &done[..done.len() - 1], &other[1..]),
+        other,
+        done.replace("abc", "changed"),
+        done.replace("done", "gone"),
+        done.replace("%4", "%8"),
+        done.replace("\"tmux_server\":101", "\"tmux_server\":102"),
+    ] {
+        let fixture = move_fixture("done");
+        fixture.respond_nth("workbox", "fleet-agents", 2, &response, 0);
+        let (_, stderr, code) = run_move(&fixture, &["workbox", "agents", "studio"]);
+        assert_eq!(code, 3, "{response}: {stderr}");
+        assert!(!fixture
+            .ssh_calls()
+            .contains(&"workbox fleet-stop".to_owned()));
+    }
+}
+
+#[test]
+fn delayed_clear_and_lossy_session_ids_cannot_erase_another_agent() {
+    let f = Fixture::new();
+    f.write_bin("tmux", PANE_TMUX);
+    let hook = |args: &[&str], pane: bool| {
+        let mut cmd = f.fleet_scripted();
+        if pane {
+            cmd.env("TMUX_PANE", "%9");
+        }
+        assert!(cmd.arg("hook").args(args).status().unwrap().success());
+    };
+    for id in ["old", "new"] {
+        hook(&["set", "--state", "needs-input", "--session-id", id], true);
+    }
+    hook(&["clear", "--session-id", "old"], true);
+    for id in ["demo/one", "demo:one", "demo_one"] {
+        hook(&["set", "--state", "done", "--session-id", id], false);
+    }
+    let out = f
+        .fleet_scripted()
+        .args(["agents", "--local", "--json"])
+        .output()
+        .unwrap();
+    let records: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(records.iter().any(|r| r["session_id"] == "new"));
+    assert_eq!(records.len(), 4);
 }
