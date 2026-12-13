@@ -471,7 +471,7 @@ pub(crate) fn send_signal(pid: u32, sig: i32) {
 }
 
 /// Signal the process group led by `pid`, as created by `process_group(0)`.
-fn send_group_signal(pid: u32, sig: i32) {
+pub(crate) fn send_group_signal(pid: u32, sig: i32) {
     let Ok(pid) = i32::try_from(pid) else {
         return;
     };

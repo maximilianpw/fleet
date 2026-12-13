@@ -145,6 +145,21 @@ Tailscale is optional. With it, `fleet status` shows whether each host is
 online and whether the connection is direct or relayed, and `--where online`
 filters by it. Without it, everything else works the same.
 
+## Local jobs and handoffs
+
+Start a check, keep working in the same terminal and return to the result.
+
+```sh
+id=$(fleet job start --name tests -- cargo test --locked)
+fleet inbox --watch
+fleet job wait "$id"
+fleet handoff --goal "Review the test results" --next "Resolve any failures"
+```
+
+Use `fleet workflow list` for the checks defined in this checkout. See
+[Local work](docs/local-work.md) for private logs, cancellation, unread
+results, Herdr focus and checkout verification.
+
 ## Coding agents
 
 Fleet doesn't run agents. It shows what they're doing and moves them. Each
@@ -156,8 +171,7 @@ agent on every machine, with what it's working on or waiting for.
 `fleet move HOST SESSION TARGET` hands an idle agent to another machine. It
 first checks that the work is committed and pushed. It then checks out the
 same branch on the target, copies the conversation transcript, and resumes
-the agent in a tmux session of the same name there. The original session ends
-only once the new one is running.
+the agent in a tmux session of the same name there. Fleet closes only a verified sole source pane after the new session starts.
 
 Hook setup and the exact move rules are in [docs/agents.md](docs/agents.md).
 
@@ -172,7 +186,7 @@ Hook setup and the exact move rules are in [docs/agents.md](docs/agents.md).
   quoted to work behind bash, zsh, or fish login shells.
 - **Tunnels on macOS** can be supervised by launchd with automatic
   reconnects, and paused or resumed with `fleet tunnel`.
-- **State is minimal:** one config file, agent state records under
+- **State is minimal:** one host config, local job and agent records under
   `~/.local/state/fleet/`, and SSH control sockets. Fleet never edits your
   SSH config.
 

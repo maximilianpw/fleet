@@ -41,6 +41,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    #[command(flatten)]
+    Work(fleet::work::Work),
     /// Print the host table. This is also the default when no command is given.
     List {
         /// Print hosts as JSON.
@@ -248,6 +250,14 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), FleetError> {
     let env = ProcessEnv::from_os();
     match cli.command {
+        Some(Commands::Work(work)) => {
+            let code = work.run().map_err(FleetError::Work)?;
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(FleetError::JobExit(code))
+            }
+        }
         Some(Commands::Completions { shell }) => {
             let mut script = Vec::new();
             generate(shell, &mut Cli::command(), "fleet", &mut script);
@@ -389,6 +399,11 @@ fn run(cli: Cli) -> Result<(), FleetError> {
             Ok(())
         }
         Some(Commands::Computer { host }) => {
+            if std::env::var("FLEET_UNATTENDED").as_deref() == Ok("1") {
+                return Err(FleetError::Work(std::io::Error::other(
+                    "desktop access is disabled for unattended work",
+                )));
+            }
             let config = load_config(cli.config.as_deref(), &env)?;
             exec_replace(&plan_computer(&config, &host)?)?;
             Ok(())

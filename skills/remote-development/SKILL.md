@@ -1,6 +1,6 @@
 ---
 name: remote-development
-description: Operate trusted remote development machines through the Fleet CLI. Use when selecting a remote host, running remote checks, opening SSH/tmux sessions, checking or moving coding agents across hosts, copying files, forwarding ports, or connecting to T3 Code.
+description: Operate trusted remote development machines through the Fleet CLI. Use for local Fleet background checks, inbox, workflows and handoffs, or when selecting a remote host, running remote checks, opening SSH/tmux sessions, checking or moving coding agents across hosts, copying files, forwarding ports, or connecting to T3 Code.
 ---
 
 # Remote Development
@@ -8,6 +8,26 @@ description: Operate trusted remote development machines through the Fleet CLI. 
 `fleet --help` and `fleet <command> --help` are the command reference. This
 skill covers what they leave out: which command fits, and what goes wrong.
 Most commands take `--json`; prefer it over parsing tables.
+
+## Local work
+
+For local tasks stay in the current checkout. These commands bypass the host
+inventory. Check `fleet --help` for availability on older installations.
+
+- Launch a trusted non-interactive check with
+  `fleet job start --name NAME -- COMMAND ...`. Save the ID. Use
+  `fleet job wait ID` for its exit code and `fleet job logs ID` for details.
+  A successful start only confirms the worker started. Stop only your own
+  jobs through `fleet job stop ID`.
+- Read `fleet inbox --json` without acknowledging the user's results.
+  `fleet job collect` consumes unread results across all directories.
+  People can inspect and focus existing panes with `fleet inbox --watch`.
+- Review the local `fleet-workflows.toml` before `fleet workflow run NAME`.
+  Each command runs with the caller's permissions. Steps stop at first
+  failure. Keep credentials out of names and logs.
+- Draft a handoff with `fleet handoff --goal TEXT --constraint TEXT --next TEXT`.
+  Check the listed checkout evidence. Re-run stale checks before claiming
+  verification. Review summaries before sharing them.
 
 ## Choose a host
 
@@ -67,7 +87,7 @@ an MCP client on any machine can drive that host's real desktop. It is meant
 to be launched by the client, for example `claude mcp add HOST-computer --
 fleet computer HOST`, not run by hand. The host must be awake and logged in.
 It drives the user's signed-in apps, so register it only for interactive
-sessions, never for unattended agents.
+sessions. Set `FLEET_UNATTENDED=1` for unattended launches. Fleet jobs set it automatically and `fleet computer` refuses it.
 
 ## Coding agents
 
@@ -81,8 +101,9 @@ host. It refuses unless the agent is done or idle and its checkout is clean,
 on a branch, and pushed. When it refuses, fix what the message names on HOST
 and retry; `--force` only overrides the idle check, and then leaves both
 sessions running. Pass `--keep` to leave the source session alive on purpose.
-Exit status 3 means the session now runs on TARGET but still also
-runs on HOST; end one of them before continuing.
+Fleet closes only the original, reverified sole pane. Exit 3 means the
+target started and Fleet could not safely finish source cleanup. Inspect
+both sides before continuing. Never close another user's pane.
 The move runs the source's recorded resume command on TARGET, so move only
 between hosts you trust.
 

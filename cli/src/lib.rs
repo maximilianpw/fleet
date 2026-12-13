@@ -22,6 +22,7 @@ pub mod ssh;
 pub mod status;
 pub mod tailscale;
 pub mod tunnels;
+pub mod work;
 
 pub use config::{
     load_config, parse_config, parse_port, resolve_config_origin, ConfigError, ConfigOrigin,
@@ -67,7 +68,12 @@ usage:
   fleet doctor [HOST] [--where EXPR] [--json]
   fleet move HOST SESSION TARGET [--keep] [--force]
   fleet hook set --state STATE [OPTIONS]
-  fleet hook clear [--session-id ID]
+  fleet hook clear [--agent NAME] [--session-id ID]
+  fleet job start [--name NAME] -- COMMAND...
+  fleet job list|collect|show|logs|wait|stop
+  fleet inbox [--watch|--json]
+  fleet workflow list|run
+  fleet handoff [--goal TEXT] [--next TEXT]
   fleet config validate
   fleet completions SHELL
 
@@ -92,6 +98,10 @@ examples:
 
 #[derive(Debug, thiserror::Error)]
 pub enum FleetError {
+    #[error("fleet: {0}")]
+    Work(#[source] io::Error),
+    #[error("")]
+    JobExit(u8),
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(transparent)]
@@ -146,7 +156,8 @@ impl FleetError {
             Self::Filter(error) => error.exit_code(),
             Self::Remote(error) => error.exit_code(),
             Self::Move(error) => error.exit_code(),
-            Self::NoMatch(_) => 1,
+            Self::NoMatch(_) | Self::Work(_) => 1,
+            Self::JobExit(code) => i32::from(*code),
             Self::Usage(_) => 2,
             Self::Output(_) => 1,
         }

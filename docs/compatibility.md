@@ -170,3 +170,15 @@ run, the cross-platform gate is BLOCKED.
 Installed cutover is a later approval. The Rust runner changes LaunchAgent
 `ProgramArguments` and may restart existing jobs on activation. That is not
 disruption-free. Keep the labels.
+
+## Local work and hook identity
+
+`job` (alias `jobs`), `workflow`, `inbox` and `handoff` bypass host configuration.
+Their state and exit codes are described in [Local work](local-work.md).
+Herdr is optional. Only interactive inbox focus changes a Herdr selection.
+`FLEET_UNATTENDED=1` disables the desktop command before config lookup.
+
+Hook records accept an optional revision counter. Older records remain
+readable. A clear can specify `--agent` and must match all supplied identities.
+Moves preserve the source on ambiguous identity or a shared tmux session.
+See [Agent status and session move](agents.md).
