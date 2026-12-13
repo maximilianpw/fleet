@@ -53,7 +53,7 @@
       aarch64-darwin = {
         os = "darwin";
         cpu = "arm64";
-        hash = "sha256-loTX7t8fuIS/T31CpvKM6AYR1KZvBf0Pc9CchvcXqbk=";
+        hash = "sha256-sOQIduAWAG8LjoOJIpei83/M0GFfzJ1d8HimDpZ/BM4=";
       };
     }.${
       stdenvNoCC.hostPlatform.system
