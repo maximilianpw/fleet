@@ -135,6 +135,7 @@ fn bounded_logs_and_interrupted_worker() {
 #[test]
 fn inbox_correlates_confirmed_sessions_and_reports_unavailable_sources() {
     let f = Fixture::new();
+    const REQUEST: &str = "hook-request-must-stay-out-of-inbox";
     run(
         &f,
         &[
@@ -147,7 +148,7 @@ fn inbox_correlates_confirmed_sessions_and_reports_unavailable_sources() {
             "--state",
             "needs-input",
             "--request",
-            "private",
+            REQUEST,
         ],
         0,
     );
@@ -168,12 +169,13 @@ echo '{"result":{"agents":[{"pane_id":"w1:p2","terminal_id":"t1","agent":"pi","a
     assert_eq!(data["rows"].as_array().unwrap().len(), 1);
     assert_eq!(data["rows"][0]["source"], "herdr");
     assert_eq!(data["rows"][0]["group"], "needs-you");
+    assert!(!data.to_string().contains(REQUEST));
     assert!(data["rows"][0]["detail"].as_str().unwrap().contains("hook"));
     f.write_bin("herdr", "#!/bin/sh\nexit 1\n");
     let data = snapshot();
     assert_eq!(data["rows"][0]["source"], "hook");
     assert_eq!(data["warnings"].as_array().unwrap().len(), 1);
-    assert!(!data.to_string().contains("private"));
+    assert!(!data.to_string().contains(REQUEST));
 }
 
 #[test]
