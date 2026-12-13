@@ -187,7 +187,8 @@ fn source_script_reports_facts_for_a_clean_pushed_branch() {
     assert_eq!(facts["branch"], "topic");
     assert_eq!(facts["remote"], "origin");
     assert_eq!(facts["upstream"], "feature/x");
-    assert_eq!(facts["top"], source.to_str().unwrap());
+    // Git resolves symlinks such as macOS's /var -> /private/var.
+    assert_eq!(Path::new(&facts["top"]), source.canonicalize().unwrap());
     assert_eq!(facts["head"].len(), 40);
     assert!(facts["head"].chars().all(|c| c.is_ascii_hexdigit()));
 }
