@@ -604,6 +604,7 @@ fn inspect_requires_unambiguous_identity_across_hosts_and_accepts_explicit_alias
     let output = f
         .fleet_scripted()
         .args(["repos", "diff", "app", "--files"])
+        .env("HOME", f.home.canonicalize().unwrap())
         .output()
         .unwrap();
     let (stdout, stderr, code) = Fixture::output_text(&output);
