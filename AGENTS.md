@@ -118,7 +118,8 @@ launchctl, and publishing are separate approvals.
 - `nix/tests/cliproxy-quota.nix`: NixOS VM test for that module
 - `nix/tests/cliproxyapi.nix`: NixOS VM test for the backend with ClickHouse
 - `nix/modules/home-manager.nix`: `programs.fleet.enable`, `.package`, snake_case `.settings`
-- `.github/workflows/check.yml`: Linux and macOS Cargo; UI verify; Nix checks
+- `.tangled/workflows/ci.yml`: Linux Cargo, UI verification and Nix package checks
+- `.github/workflows/check.yml`: macOS Cargo and Nix checks, Linux KVM tests
 
 Each package's Nix source is scoped to its own directory, so editing one
 package does not rebuild the others. The UI version string is

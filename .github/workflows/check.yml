@@ -19,18 +19,6 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  cargo-linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@46817827a5bfabe028bf34e1cce71fd40e2ff697 # 1.95.0
-        with:
-          components: rustfmt, clippy
-      - run: sudo apt-get update && sudo apt-get install --yes fish
-      - run: cargo fmt --all --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: FLEET_REQUIRE_FISH=1 FLEET_REQUIRE_GIT=1 cargo test --locked --all-targets
-
   cargo-macos:
     runs-on: macos-latest
     steps:
@@ -43,30 +31,13 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: FLEET_REQUIRE_FISH=1 FLEET_REQUIRE_GIT=1 cargo test --locked --all-targets
 
-  cliproxy-ui:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/cliproxy-ui
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "24"
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: "1.3.14"
-      - run: bun install --frozen-lockfile
-      - run: bun run verify
-
-  nix-linux:
+  # Spindle builds the Linux packages, but these tests boot nested KVM guests.
+  nixos-vm-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: DeterminateSystems/determinate-nix-action@527f17dd63d2d60d3e5552934bc84b9a33a14d11 # v3
-      - run: nix build "path:$PWD#fleet" "path:$PWD#checks.x86_64-linux.fleet" "path:$PWD#checks.x86_64-linux.home-manager" "path:$PWD#checks.x86_64-linux.alejandra" "path:$PWD#cliproxy-ui" "path:$PWD#checks.x86_64-linux.cliproxy-ui" "path:$PWD#cliproxy-quota" "path:$PWD#checks.x86_64-linux.cliproxy-quota" "path:$PWD#checks.x86_64-linux.cliproxy-quota-nixos" --no-link
-      - run: nix build "path:$PWD#cliproxyapi" "path:$PWD#checks.x86_64-linux.cliproxyapi-nixos" --no-link
-      - run: nix eval --raw "path:$PWD#packages.aarch64-darwin.fleet.name"
+      - run: nix build --no-link .#checks.x86_64-linux.cliproxy-quota-nixos .#checks.x86_64-linux.cliproxyapi-nixos
 
   nix-macos:
     runs-on: macos-latest
