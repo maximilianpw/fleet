@@ -16,6 +16,7 @@ pub mod moving;
 pub mod ports;
 pub mod process;
 pub mod remote;
+pub mod repos;
 pub mod runner;
 pub mod select;
 pub mod ssh;
@@ -49,6 +50,11 @@ pub const USAGE: &str = "\
 usage:
   fleet list [--json]
   fleet status [HOST...] [--where EXPR] [--json]
+  fleet repos [status|compare|doctor] [HOST...] [--where EXPR] [--root PATH]... [--all] [--json]
+  fleet repos inspect NAME [--host HOST]... [--where EXPR] [--root PATH]... [--json]
+  fleet repos diff NAME [--host HOST]... [--where EXPR] [--root PATH]... [--files] [--json]
+  fleet repos doctor HOST --checkout PATH [--verify-remotes] [--json]
+  fleet repos fix PATH --from URL --to URL [--apply] [--json]
   fleet agents [HOST...] [--where EXPR] [--local] [--json]
   fleet pick [--where EXPR] [--all]
   fleet ssh HOST [SESSION] [--forward PORT|LOCAL_PORT:REMOTE_PORT]...

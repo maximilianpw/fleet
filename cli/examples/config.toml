@@ -28,6 +28,7 @@ gui = false
 long_running_agents = true
 tmux_command = "tmux"
 tmux_session = "main"
+# repo_roots = ["~/src", "~/other projects"]
 
 [tunnels]
 supervisor = "none"

@@ -56,6 +56,7 @@ Optional host fields, with runtime defaults:
 | `tmux_session` | `main` |
 | `t3code_port` | unset; `fleet t3` requires it |
 | `tailscale_name` | unset; `status` matches the host name, `ssh_target`, and `display_target` against Tailscale peers |
+| `repo_roots` | `[]`; roots for `fleet repos` on this host |
 | `alias_targets.<alias>` | inherit canonical targets |
 
 Nix sets `display_target` to the inventory hostname so `list` can show the
@@ -79,8 +80,49 @@ unknown `HOST:PATH` endpoint is rejected before `scp` starts.
 `tailscale_name` is the peer's Tailscale HostName or MagicDNS name. If the
 tailnet lists more than one node for a machine, Fleet prefers the online one;
 set `tailscale_name` to a node's MagicDNS name to pin that node. It only
-affects presence in `fleet status` and `--where online`. Fleet still connects
-through `ssh_target`.
+affects presence in `fleet status`, `fleet repos`, `fleet agents`, and
+`--where online`. Fleet still connects through `ssh_target`.
+
+### Repository roots
+
+Add `repo_roots = ["~/src", "~/other projects"]` inside a host table (before
+any alias subtables). Home Manager uses the same field. No roots means no
+scan. One or more `--root PATH` options **replace** the list on every selected
+host for that invocation. Quote `'~/src'` so each host uses its own home.
+
+Use up to 16 literal absolute or `~/` paths (8192 bytes total). A trailing
+slash is fine. Don't use `/` or `~` alone, empty components, `.` or `..` components,
+backslashes, or control characters. Fleet doesn't expand variables or globs.
+Use trusted checkout directories, not URLs or credentials. Reports include
+paths, branch names and normalized origin identities. Only `repos diff
+--files` includes changed filenames. Fleet omits raw remote URLs and stderr.
+
+Fleet inspects up to 256 directories per host across the roots and their
+immediate children. It checks explicit roots first and divides the remaining
+budget evenly among them. It skips symlinks, newline-containing names, and bare
+repositories. A `.git` file counts, so linked worktrees appear separately.
+Each host has a 20-second query deadline. Finished rows survive a timeout.
+Where `timeout` is installed, each `git status` also has a five-second limit.
+If discovery is truncated, rerun
+with narrower roots. Missing, unreadable, or symlinked roots are reported.
+
+### Repository aliases
+
+Fleet groups checkouts by normalized origin, not directory name. If you've
+confirmed that two addresses refer to one project, you can declare that in
+the top-level `repo_aliases` table. Home Manager accepts the same mapping.
+
+```toml
+[repo_aliases]
+"tangled.org/old.example/app" = "tangled.org/new.example/app"
+"github.com/team/app" = "tangled.org/new.example/app"
+```
+
+Use a lowercase host followed by the case-sensitive path, without a scheme,
+credentials or the trailing `.git`. A `did:plc:` owner must have 24 lowercase
+base32 characters after the prefix. Chains and cycles are invalid. An alias
+only groups observations for comparison, inspection and diff. It never
+rewrites a URL, redirects a live check, copies commits or links accounts.
 
 ### Tunnels
 

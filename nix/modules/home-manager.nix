@@ -17,6 +17,12 @@
   tmuxSessionPattern = "[A-Za-z0-9_.-]+";
   textType = types.strMatching "[^[:cntrl:]]*";
   portType = types.ints.between 1 65535;
+  validRepoRoot = root: let
+    path = lib.removeSuffix "/" (lib.removePrefix "/" (lib.removePrefix "~" root));
+  in
+    (lib.hasPrefix "/" root || lib.hasPrefix "~/" root)
+    && !(lib.hasInfix "\\" root)
+    && lib.all (part: !(lib.elem part ["" "." ".."])) (lib.splitString "/" path);
 
   escapeTOMLString = value:
     "\""
@@ -72,7 +78,7 @@
     client_enrolled = ${toTOMLValue host.client_enrolled}
     gui = ${toTOMLValue host.gui}
     long_running_agents = ${toTOMLValue host.long_running_agents}
-    ${optionalLine "tmux_command" host.tmux_command}${optionalLine "tmux_session" host.tmux_session}${optionalLine "t3code_port" host.t3code_port}${optionalLine "tailscale_name" host.tailscale_name}${concatMapStrings (alias: renderAliasTarget name alias host.alias_targets.${alias}) aliasNames}
+    ${optionalLine "tmux_command" host.tmux_command}${optionalLine "tmux_session" host.tmux_session}${optionalLine "t3code_port" host.t3code_port}${optionalLine "tailscale_name" host.tailscale_name}${optionalString (host.repo_roots != []) (optionalLine "repo_roots" host.repo_roots)}${concatMapStrings (alias: renderAliasTarget name alias host.alias_targets.${alias}) aliasNames}
   '';
 
   renderMapping = mapping: ''
@@ -90,6 +96,7 @@
   in ''
     schema_version = ${toTOMLValue settings.schema_version}
     current_host = ${toTOMLValue settings.current_host}
+    ${optionalString (settings.repo_aliases != {}) ("[repo_aliases]\n" + concatMapStrings (alias: "${formatKey alias} = ${toTOMLValue settings.repo_aliases.${alias}}\n") (lib.attrNames settings.repo_aliases))}
 
     ${concatMapStrings (name: renderHost name settings.hosts.${name}) hostNames}[tunnels]
     supervisor = ${toTOMLValue settings.tunnels.supervisor}
@@ -189,6 +196,13 @@
         default = null;
         description = "Tailscale HostName or MagicDNS name for fleet status presence. When null, Fleet matches the host name, ssh_target, and display_target.";
       };
+      repo_roots = mkOption {
+        type =
+          types.addCheck (types.listOf (types.addCheck textType validRepoRoot)) (roots:
+            lib.length roots <= 16 && builtins.stringLength (concatStringsSep "" roots) <= 8192);
+        default = [];
+        description = "Absolute or ~/ directories to inspect with fleet repos, including immediate children.";
+      };
       alias_targets = mkOption {
         type = types.attrsOf (types.submodule aliasTargetModule);
         default = {};
@@ -235,6 +249,11 @@
       current_host = mkOption {
         type = types.strMatching hostNamePattern;
         description = "Canonical hosts-table key for this machine. Not inferred from hostname.";
+      };
+      repo_aliases = mkOption {
+        type = types.attrsOf textType;
+        default = {};
+        description = "Explicit normalized origin identities mapped directly to canonical host/path identities for Fleet comparisons.";
       };
       hosts = mkOption {
         type = types.attrsOf (types.submodule hostModule);

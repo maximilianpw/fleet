@@ -53,6 +53,32 @@ A host that `status` shows as offline was not contacted. `fleet doctor HOST`
 tries SSH regardless and says whether the failure is authentication,
 reachability, or a missing tool.
 
+## Find a checkout
+
+Start with `fleet repos inspect NAME --json` and `fleet repos diff NAME --json`.
+Use the full normalized origin for automation. Treat `reported_agents` as
+last-known hook evidence, not proof a checkout is idle. Check `risks`,
+`inventory_complete` and truncation before choosing a checkout. Only request
+`diff NAME --files` when filenames are appropriate to share. Overlapping
+paths warrant review, not automatic synchronization. Use `--host HOST` to
+narrow either command. Pass suggested `argv` as arguments, never shell text.
+
+Use `fleet repos [HOST...] --json` for branch and worktree status. Add
+`--root '~/src'` to override per-host `repo_roots`. Only roots and immediate
+children are checked. Inspect host state, unavailable roots, truncation and
+checkout errors before concluding a checkout is absent. Ahead/behind uses
+cached upstream refs only. Zero counts don't establish that a remote URL
+works, that a push succeeded or that moving a session is safe. Treat null
+`dirty` as unknown. Use `fleet repos compare` to compare HEADs by origin and
+`fleet repos doctor` for cached diagnostics. The latter is separate from
+`fleet doctor`, which checks host health.
+
+Only use `doctor HOST --checkout PATH --verify-remotes` with permission to
+contact that trusted checkout's Git server. A failed check need not mean a
+broken URL. `fleet repos fix PATH --from URL --to URL` previews a local origin
+change. Never put credentials in the URLs. Require explicit authorization
+before `--apply`. It changes the local origin for future fetches and pushes.
+
 ## Run work
 
 - **Finite checks:** `fleet run HOST COMMAND...`. It execs `ssh`, so the exit

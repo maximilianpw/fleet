@@ -609,6 +609,48 @@ pub fn parse_agent_records(json: &str) -> Option<Vec<AgentRecord>> {
     Some(values.into_iter().filter_map(record_from_value).collect())
 }
 
+/// Minimal hook evidence for repository inspection. Do not call local_agents:
+/// its normal liveness check can prune records and take a write lock.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RepoActivity {
+    pub cwd: String,
+    pub agent: String,
+    pub state: AgentState,
+    pub updated_at: u64,
+}
+
+pub fn repo_activity(env: &AgentEnv) -> Option<Vec<RepoActivity>> {
+    let mut activity = Vec::new();
+    for (n, entry) in fs::read_dir(env.state_dir().ok()?).ok()?.enumerate() {
+        if n >= 128 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json")
+            || entry.file_name().to_string_lossy().starts_with('.')
+        {
+            continue;
+        }
+        if !entry.file_type().ok()?.is_file() || entry.metadata().ok()?.len() > 65536 {
+            return None;
+        }
+        let record = read_record(&path)?;
+        if let Some(cwd) = record.cwd {
+            if cwd.len() > 4096 || record.agent.len() > 64 {
+                return None;
+            }
+            activity.push(RepoActivity {
+                cwd,
+                agent: record.agent,
+                state: record.state,
+                updated_at: record.updated_at,
+            });
+        }
+    }
+    Some(activity)
+}
+
 fn read_dir_records(dir: &Path) -> Result<Vec<(PathBuf, AgentRecord)>, AgentError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,

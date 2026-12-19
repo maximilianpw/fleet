@@ -66,6 +66,7 @@
     darwinSettings = {
       schema_version = 1;
       current_host = "laptop";
+      repo_aliases."old.example.test/team/app" = "forge.example.test/team/app";
       hosts = {
         laptop = laptopHost;
         workbox =
@@ -76,6 +77,7 @@
             forward_target = "fleet-forward-workbox";
             t3code_port = 51000;
             tailscale_name = "workbox-node";
+            repo_roots = ["~/src" "~/other projects"];
             alias_targets.dev = {
               ssh_target = "dev";
               tmux_target = "tm-dev";
@@ -295,6 +297,8 @@
       assert lib.hasInfix ''supervisor = "none"'' linuxToml;
       assert lib.hasInfix ''current_host = "laptop"'' darwinToml;
       assert lib.hasInfix ''supervisor = "launchd"'' darwinToml;
+      assert lib.hasInfix ''repo_roots = [ "~/src", "~/other projects" ]'' darwinToml;
+      assert (builtins.fromTOML darwinToml).repo_aliases == darwinSettings.repo_aliases;
       assert lib.hasInfix ''display_target = "workbox.example.test"'' darwinToml;
       assert lib.hasInfix ''forward_target = "fleet-forward-dev"'' darwinToml;
       assert lib.hasInfix ''label = "org.nix-community.home.fleet-tunnel-3000"'' darwinToml;

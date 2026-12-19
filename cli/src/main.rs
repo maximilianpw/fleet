@@ -62,12 +62,23 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect Git checkouts, compare commits, diagnose origins or preview a local repair.
+    #[command(args_conflicts_with_subcommands = true)]
+    Repos {
+        #[command(subcommand)]
+        command: Option<ReposCli>,
+        #[command(flatten)]
+        args: RepoStatusArgs,
+    },
     /// List agents that reported through `fleet hook`, on every host.
     Agents {
         /// Canonical names or aliases. Default: every host.
         hosts: Vec<String>,
         #[arg(long = "where", value_name = "EXPR")]
         filter: Option<String>,
+        /// Read only the fields used for checkout activity, without pruning hooks.
+        #[arg(long, hide = true, requires = "local")]
+        repo_activity: bool,
         /// Only this machine's records. Does not read Fleet configuration.
         #[arg(long, conflicts_with_all = ["hosts", "filter"])]
         local: bool,
@@ -189,6 +200,109 @@ enum Commands {
 }
 
 #[derive(Debug, Subcommand)]
+enum ReposCli {
+    /// Show branch, cached divergence and worktree changes (default).
+    Status(RepoStatusArgs),
+    /// Group checkouts by origin and compare HEAD commits, without fetching.
+    Compare(RepoStatusArgs),
+    /// Show checkout risks, local branches, operations and reported agent activity.
+    Inspect(ProjectArgs),
+    /// Count worktree changes. File names stay on the host unless --files is set.
+    Diff {
+        #[command(flatten)]
+        args: ProjectArgs,
+        /// Include bounded file names and possible cross-checkout overlap.
+        #[arg(long)]
+        files: bool,
+    },
+    /// Diagnose cached upstream and origin problems. No Git network access by default.
+    Doctor {
+        #[command(flatten)]
+        args: RepoStatusArgs,
+        /// Run a noninteractive ls-remote on one trusted host's exact checkout.
+        #[arg(long, requires = "checkout")]
+        verify_remotes: bool,
+        /// Inspect this exact checkout on one explicit host. No child discovery.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["roots", "filter"])]
+        checkout: Option<String>,
+    },
+    /// Preview an origin URL change in one local checkout. Never changes a server.
+    Fix {
+        /// Absolute or ~/ path of one trusted, standalone local checkout.
+        checkout: String,
+        /// Expected current origin URL, without credentials.
+        #[arg(long)]
+        from: String,
+        /// Replacement HTTPS or SSH URL, without credentials.
+        #[arg(long)]
+        to: String,
+        /// Apply only if the checkout still has the expected origin.
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+struct ProjectArgs {
+    /// Normalized origin (host/owner/repo) or unambiguous repository name.
+    name: String,
+    /// Limit discovery to these inventory hosts or aliases. Repeatable.
+    #[arg(long = "host", value_name = "HOST")]
+    hosts: Vec<String>,
+    #[arg(long = "where", value_name = "EXPR")]
+    filter: Option<String>,
+    /// Replace configured roots on the selected hosts. Repeatable.
+    #[arg(long = "root", value_name = "PATH")]
+    roots: Vec<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+impl ProjectArgs {
+    fn run(
+        &self,
+        config: &fleet::FleetConfig,
+        env: &ProcessEnv,
+        detail: fleet::repos::Detail,
+    ) -> Result<(), FleetError> {
+        let filter = self.filter.as_deref().map(HostFilter::parse).transpose()?;
+        let view = fleet::repos::View::Project {
+            name: &self.name,
+            detail,
+        };
+        fleet::repos::run(
+            config,
+            &self.hosts,
+            filter.as_ref(),
+            &self.roots,
+            view,
+            env,
+            self.json,
+        )
+    }
+}
+
+#[derive(Debug, clap::Args)]
+struct RepoStatusArgs {
+    /// Include clean checkouts matching their cached upstream in human status.
+    #[arg(long)]
+    all: bool,
+    /// Canonical names or aliases. Default: every host.
+    hosts: Vec<String>,
+    /// Filter hosts as in fleet status, e.g. 'os=linux,!local'.
+    #[arg(long = "where", value_name = "EXPR")]
+    filter: Option<String>,
+    /// Replace repo_roots on each host. Check this path and immediate children.
+    /// Repeat for multiple roots. Quote '~/src' to use each host's home.
+    #[arg(long = "root", value_name = "PATH")]
+    roots: Vec<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
 enum ConfigCli {
     /// Parse and validate configuration. Exit 0 if valid, 2 if invalid.
     Validate,
@@ -288,12 +402,67 @@ fn run(cli: Cli) -> Result<(), FleetError> {
             let filter = filter.as_deref().map(HostFilter::parse).transpose()?;
             run_status_command(&config, &hosts, filter.as_ref(), &env, json, false)
         }
+        Some(Commands::Repos { command, args }) => {
+            use fleet::repos::View;
+            let config = load_config(cli.config.as_deref(), &env)?;
+            let (args, view) = match command {
+                None => (args, View::Status),
+                Some(ReposCli::Status(status)) => (status, View::Status),
+                Some(ReposCli::Compare(args)) => (args, View::Compare),
+                Some(ReposCli::Inspect(args)) => {
+                    return args.run(&config, &env, fleet::repos::Detail::Inspect)
+                }
+                Some(ReposCli::Diff { args, files }) => {
+                    return args.run(&config, &env, fleet::repos::Detail::Diff { files })
+                }
+                Some(ReposCli::Doctor {
+                    mut args,
+                    verify_remotes,
+                    checkout,
+                }) => {
+                    if let Some(path) = checkout {
+                        args.roots.push(path);
+                        (args, View::Checkout { verify_remotes })
+                    } else {
+                        (args, View::Doctor)
+                    }
+                }
+                Some(ReposCli::Fix {
+                    checkout,
+                    from,
+                    to,
+                    apply,
+                    json,
+                }) => {
+                    return fleet::repos::fix(&env, &checkout, &from, &to, apply, json);
+                }
+            };
+            let view = if args.all && matches!(view, View::Status) {
+                View::All
+            } else {
+                view
+            };
+            let filter = args.filter.as_deref().map(HostFilter::parse).transpose()?;
+            fleet::repos::run(
+                &config,
+                &args.hosts,
+                filter.as_ref(),
+                &args.roots,
+                view,
+                &env,
+                args.json,
+            )
+        }
         Some(Commands::Agents {
             hosts,
             filter,
             local,
             json,
+            repo_activity,
         }) => {
+            if repo_activity {
+                return write_json(&fleet::agents::repo_activity(&AgentEnv::from_os()));
+            }
             if local {
                 return run_local_agents(json);
             }

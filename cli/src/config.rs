@@ -102,6 +102,10 @@ pub enum ConfigError {
     InvalidRemoteHost { host: String },
     #[error("fleet: invalid tunnel label: {label}")]
     InvalidLabel { label: String },
+    #[error("fleet: invalid repo_roots or --root: use up to 16 absolute or ~/ paths (no empty, . or .. components, backslashes or control characters; 8192 bytes total)")]
+    InvalidRepoRoots,
+    #[error("fleet: repo_aliases must map normalized host/path identities directly to a canonical identity (no chains or cycles)")]
+    InvalidRepoAliases,
     #[error("fleet: invalid tmux_session for host '{host}'")]
     InvalidTmuxSession { host: String },
     #[error("fleet: invalid tmux_command for host '{host}'")]
@@ -193,6 +197,8 @@ pub struct HostConfig {
     pub t3code_port: Option<Port>,
     pub tailscale_name: Option<String>,
     #[serde(default)]
+    pub repo_roots: Vec<String>,
+    #[serde(default)]
     pub alias_targets: BTreeMap<String, AliasTargets>,
 }
 
@@ -239,6 +245,8 @@ pub struct FleetConfig {
     pub schema_version: u32,
     pub current_host: String,
     pub hosts: BTreeMap<String, HostConfig>,
+    #[serde(default)]
+    pub repo_aliases: BTreeMap<String, String>,
     #[serde(default)]
     pub tunnels: TunnelsConfig,
 }
@@ -454,6 +462,24 @@ pub fn parse_config(text: &str) -> Result<FleetConfig, ConfigError> {
     Ok(config)
 }
 
+pub fn validate_repo_roots(roots: &[String]) -> Result<(), ConfigError> {
+    if roots.len() > 16 || roots.iter().map(String::len).sum::<usize>() > 8192 {
+        return Err(ConfigError::InvalidRepoRoots);
+    }
+    for root in roots {
+        let Some(path) = root.strip_prefix("~/").or_else(|| root.strip_prefix('/')) else {
+            return Err(ConfigError::InvalidRepoRoots);
+        };
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || crate::remote::validate_script_value(path).is_err()
+        {
+            return Err(ConfigError::InvalidRepoRoots);
+        }
+    }
+    Ok(())
+}
+
 fn validate_config(config: &FleetConfig) -> Result<(), ConfigError> {
     if config.schema_version != SCHEMA_VERSION {
         return Err(ConfigError::UnsupportedSchema {
@@ -466,12 +492,22 @@ fn validate_config(config: &FleetConfig) -> Result<(), ConfigError> {
         });
     }
 
+    for (alias, canonical) in &config.repo_aliases {
+        if !crate::repos::is_identity(alias)
+            || !crate::repos::is_identity(canonical)
+            || config.repo_aliases.contains_key(canonical)
+        {
+            return Err(ConfigError::InvalidRepoAliases);
+        }
+    }
+
     let canonicals: BTreeSet<&str> = config.hosts.keys().map(String::as_str).collect();
     let mut aliases_seen: BTreeMap<&str, &str> = BTreeMap::new();
 
     for (name, host) in &config.hosts {
         validate_ssh_target(name)?;
         validate_ssh_target(&host.ssh_target)?;
+        validate_repo_roots(&host.repo_roots)?;
         if let Some(target) = &host.display_target {
             if target.chars().any(char::is_control) {
                 return Err(TargetError::Unsafe {

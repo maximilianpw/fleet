@@ -40,6 +40,7 @@ workbox            main           ✓ done        codex    40m   Release notes d
 ```sh
 fleet                                   # list declared hosts
 fleet status                            # online state, tmux sessions, agents
+fleet repos                             # Git checkouts under configured roots
 fleet ssh workbox                       # attach to workbox's tmux session "main"
 fleet ssh workbox agents --forward 5173 # another session, with a port forward
 fleet run workbox make test             # one-off command over SSH
@@ -133,6 +134,7 @@ user = "developer"
 client_enrolled = true
 gui = false
 long_running_agents = true       # OK for unattended agent work
+repo_roots = ["~/src"]           # optional, used only by fleet repos
 ```
 
 Check it with `fleet config validate`. The fields, optional overrides (tmux
@@ -144,6 +146,45 @@ supervised tunnels are described in
 Tailscale is optional. With it, `fleet status` shows whether each host is
 online and whether the connection is direct or relayed, and `--where online`
 filters by it. Without it, everything else works the same.
+
+## Git checkouts across hosts
+
+```sh
+fleet repos                                   # work and discrepancies first
+fleet repos --all                             # include clean matches
+fleet repos inspect app --json                 # branches, operations, stashes, hooks
+fleet repos diff app                           # counts by checkout
+fleet repos diff app --files --host dev        # include paths on one host
+fleet repos status dev --json                 # one inventory alias
+fleet repos --where 'os=linux' --root '~/src' # override roots on those hosts
+```
+
+Fleet checks each root and its immediate children, not the entire home
+folder. Hosts without [repo_roots](docs/configuration.md#repository-roots)
+are listed but not queried. Remote machines need Git, not Fleet.
+
+Identify a project by its origin, such as `github.com/team/app` or
+`tangled.org/team.example/app`. A short name such as `app` works when it
+matches one project across the selected hosts. To group renamed or related
+origins, use [explicit aliases](docs/configuration.md#repository-aliases).
+
+Each checkout shows its branch, commit and local work. **Ahead/behind uses
+cached refs.** Two machines can both show zero ahead and behind while running
+different commits. Use `compare` to check. Use `doctor` to investigate a
+missing upstream or an origin that stopped working after an account rename.
+
+```sh
+fleet repos compare --root '~/src'
+fleet repos doctor dev --checkout '~/src/app'
+# Optional: contact this trusted checkout's Git server, without fetching.
+fleet repos doctor dev --checkout '~/src/app' --verify-remotes
+
+# Preview on the machine with the checkout. Only --apply changes local config.
+fleet repos fix '~/src/app' --from https://forge.example.test/old/app.git --to https://forge.example.test/new/app.git
+```
+
+See the [four-slide demo](docs/fleet-repos.html) or the
+[JSON and safety reference](docs/compatibility.md#repository-commands).
 
 ## Local jobs and handoffs
 
