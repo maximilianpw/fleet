@@ -49,9 +49,7 @@ describe('provider probe proxy forwarding', () => {
     async (brand) => {
       requestSpy = spyOn(apiCallApi, 'request').mockResolvedValue(success);
       const hook = captureHook(() => useConnectivityTest({ ...args, brand }, messages));
-      if (brand === 'claude') await hook.runClaude();
-      else if (brand === 'gemini' || brand === 'interactions') await hook.runGemini();
-      else await hook.runCodex();
+      await hook.run();
       expect(requestSpy.mock.calls[0][0].proxy_url).toBe('socks5://proxy.example:1080');
     }
   );

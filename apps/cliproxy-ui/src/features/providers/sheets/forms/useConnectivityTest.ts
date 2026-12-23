@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiCallApi, getApiCallErrorMessage } from '@/services/api';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { apiCallApi, getApiCallErrorMessage, type ApiCallRequest } from '@/services/api';
 import {
   buildCodexResponsesEndpoint,
   buildClaudeMessagesEndpoint,
@@ -9,7 +9,7 @@ import {
   INTERACTIONS_API_REVISION,
   buildOpenAIChatCompletionsEndpoint,
 } from '@/components/providers/utils';
-import { buildHeaderObject, hasHeader } from '@/utils/headers';
+import { bearerToken, buildHeaderObject, hasHeader } from '@/utils/headers';
 import { getErrorMessage } from '@/utils/helpers';
 import type { ApiKeyEntryInput, ModelEntryInput, ProviderBrand } from '../../types';
 
@@ -47,13 +47,6 @@ const pickModel = (testModel: string | undefined, models: ModelEntryInput[]): st
   return '';
 };
 
-const resolveBearerToken = (headers: Record<string, string>): string => {
-  const auth = Object.entries(headers).find(([k]) => k.toLowerCase() === 'authorization')?.[1];
-  if (!auth) return '';
-  const match = String(auth).match(/^Bearer\s+(.+)$/i);
-  return match ? match[1].trim() : '';
-};
-
 export interface UseConnectivityTestArgs {
   brand: ProviderBrand;
   baseUrl: string;
@@ -77,17 +70,124 @@ export interface ConnectivityErrorMessages {
 }
 
 export interface UseConnectivityTestResult {
+  /** One status per API key entry of an OpenAI-compatible provider. */
   openaiStatuses: ConnectivityStatus[];
-  codexStatus: ConnectivityStatus;
-  geminiStatus: ConnectivityStatus;
-  claudeStatus: ConnectivityStatus;
+  /** Status of the single credential every other brand has. */
+  status: ConnectivityStatus;
   isTestingAny: boolean;
   runOpenAIKey: (idx: number) => Promise<boolean>;
   runOpenAIAllKeys: () => Promise<void>;
-  runCodex: () => Promise<void>;
-  runGemini: () => Promise<void>;
-  runClaude: () => Promise<void>;
+  run: () => Promise<void>;
 }
+
+type Requirement = 'baseUrl' | 'endpoint' | 'model' | 'apiKey';
+
+interface ProbeProtocol {
+  /** Checked in this order; the first one missing is the error shown. */
+  requires: Requirement[];
+  endpoint: (baseUrl: string, model: string) => string;
+  keyHeader: string;
+  extraHeaders?: Record<string, string>;
+  body: (model: string) => unknown;
+}
+
+const RESPONSES: ProbeProtocol = {
+  requires: ['baseUrl', 'endpoint', 'model', 'apiKey'],
+  endpoint: buildCodexResponsesEndpoint,
+  keyHeader: 'Authorization',
+  body: (model) => ({ model, input: 'Hi', stream: false }),
+};
+
+const PROTOCOLS: Partial<Record<ProviderBrand, ProbeProtocol>> = {
+  codex: RESPONSES,
+  meta: RESPONSES,
+  xai: RESPONSES,
+  openaiCompatibility: {
+    requires: ['baseUrl', 'endpoint', 'apiKey', 'model'],
+    endpoint: buildOpenAIChatCompletionsEndpoint,
+    keyHeader: 'Authorization',
+    body: (model) => ({
+      model,
+      messages: [{ role: 'user', content: 'Hi' }],
+      stream: false,
+      max_tokens: 5,
+    }),
+  },
+  gemini: {
+    requires: ['model', 'endpoint', 'apiKey'],
+    endpoint: buildGeminiGenerateContentEndpoint,
+    keyHeader: 'x-goog-api-key',
+    body: () => ({
+      contents: [{ parts: [{ text: 'Hi' }] }],
+      generationConfig: { maxOutputTokens: 8 },
+    }),
+  },
+  interactions: {
+    requires: ['model', 'endpoint', 'apiKey'],
+    endpoint: buildInteractionsEndpoint,
+    keyHeader: 'x-goog-api-key',
+    extraHeaders: { 'Api-Revision': INTERACTIONS_API_REVISION },
+    body: buildInteractionsProbePayload,
+  },
+  claude: {
+    requires: ['endpoint', 'model', 'apiKey'],
+    endpoint: buildClaudeMessagesEndpoint,
+    keyHeader: 'x-api-key',
+    extraHeaders: { 'anthropic-version': DEFAULT_ANTHROPIC_VERSION },
+    body: (model) => ({ model, max_tokens: 8, messages: [{ role: 'user', content: 'Hi' }] }),
+  },
+};
+
+const firstFilled = (...values: Array<string | undefined>): string =>
+  values.map((value) => (value ?? '').trim()).find(Boolean) ?? '';
+
+/** The request that tests a credential, or which requirement the form does not meet yet. */
+const planProbe = (
+  protocol: ProbeProtocol,
+  args: UseConnectivityTestArgs,
+  entry?: ApiKeyEntryInput
+): ApiCallRequest | Requirement => {
+  const isOpenAI = args.brand === 'openaiCompatibility';
+  const baseUrl = (args.baseUrl ?? '').trim();
+  const model = pickModel(args.testModel, args.models);
+  const custom = buildHeaderObject(args.formHeaders);
+  const authIndex = firstFilled(entry?.authIndex, args.authIndex) || undefined;
+  const key = isOpenAI
+    ? firstFilled(entry?.apiKey, entry?.existingApiKey)
+    : firstFilled(
+        args.apiKey,
+        args.fallbackApiKey,
+        args.brand === 'claude' ? bearerToken(custom) : ''
+      );
+  const url = protocol.endpoint(baseUrl, model);
+  const met: Record<Requirement, unknown> = {
+    baseUrl,
+    model,
+    endpoint: url,
+    apiKey: key || authIndex || (!isOpenAI && hasHeader(custom, protocol.keyHeader)),
+  };
+  const missing = protocol.requires.find((requirement) => !met[requirement]);
+  if (missing) return missing;
+
+  const credential = key || '$TOKEN$';
+  const defaults = {
+    ...protocol.extraHeaders,
+    [protocol.keyHeader]:
+      protocol.keyHeader === 'Authorization' ? `Bearer ${credential}` : credential,
+  };
+  const header: Record<string, string> = { 'Content-Type': 'application/json', ...custom };
+  for (const [name, value] of Object.entries(defaults)) {
+    if (!hasHeader(header, name)) header[name] = value;
+  }
+  return {
+    authIndex,
+    proxy_url: (isOpenAI ? entry?.proxyUrl : args.proxyUrl)?.trim() || undefined,
+    method: 'POST',
+    url,
+    header,
+    data: JSON.stringify(protocol.body(model)),
+  };
+};
 
 export function useConnectivityTest(
   args: UseConnectivityTestArgs,
@@ -111,9 +211,7 @@ export function useConnectivityTest(
   const [openaiStatuses, setOpenaiStatuses] = useState<ConnectivityStatus[]>(() =>
     Array.from({ length: entriesCount }, () => IDLE)
   );
-  const [codexStatus, setCodexStatus] = useState<ConnectivityStatus>(IDLE);
-  const [geminiStatus, setGeminiStatus] = useState<ConnectivityStatus>(IDLE);
-  const [claudeStatus, setClaudeStatus] = useState<ConnectivityStatus>(IDLE);
+  const [status, setStatus] = useState<ConnectivityStatus>(IDLE);
   const [inFlight, setInFlight] = useState(0);
 
   const entrySignatures = useMemo(
@@ -170,397 +268,64 @@ export function useConnectivityTest(
     if (lastSignatureRef.current === signature) return;
     lastSignatureRef.current = signature;
     setOpenaiStatuses((prev) => prev.map(() => IDLE));
-    setCodexStatus(IDLE);
-    setGeminiStatus(IDLE);
-    setClaudeStatus(IDLE);
+    setStatus(IDLE);
   }, [signature]);
 
-  const updateOpenaiStatus = useCallback((idx: number, value: ConnectivityStatus) => {
-    setOpenaiStatuses((prev) => {
-      const next = [...prev];
-      next[idx] = value;
-      return next;
-    });
-  }, []);
-
-  const runOpenAIKey = useCallback(
-    async (idx: number): Promise<boolean> => {
-      if (brand !== 'openaiCompatibility') return false;
-
-      const trimmedBase = baseUrl.trim();
-      if (!trimmedBase) {
-        updateOpenaiStatus(idx, {
-          state: 'error',
-          message: messages.baseUrlRequired,
-        });
-        return false;
-      }
-      const endpoint = buildOpenAIChatCompletionsEndpoint(trimmedBase);
-      if (!endpoint) {
-        updateOpenaiStatus(idx, {
-          state: 'error',
-          message: messages.endpointInvalid,
-        });
-        return false;
-      }
-      const entry = apiKeyEntries?.[idx];
-      const entryKey = (entry?.apiKey ?? '').trim() || (entry?.existingApiKey ?? '').trim();
-      const resolvedAuthIndex =
-        (entry?.authIndex ?? '').trim() || (authIndex ?? '').trim() || undefined;
-      if (!entryKey && !resolvedAuthIndex) {
-        updateOpenaiStatus(idx, {
-          state: 'error',
-          message: messages.apiKeyRequired,
-        });
-        return false;
-      }
-      const model = pickModel(testModel, models);
-      if (!model) {
-        updateOpenaiStatus(idx, {
-          state: 'error',
-          message: messages.modelRequired,
-        });
-        return false;
-      }
-
-      const headerObj: Record<string, string> = {
-        'Content-Type': 'application/json',
-        ...buildHeaderObject(formHeaders),
-      };
-      if (!hasHeader(headerObj, 'authorization')) {
-        if (entryKey) {
-          headerObj.Authorization = `Bearer ${entryKey}`;
-        } else if (resolvedAuthIndex) {
-          headerObj.Authorization = 'Bearer $TOKEN$';
-        }
-      }
-
-      updateOpenaiStatus(idx, { state: 'loading', message: '' });
-      setInFlight((n) => n + 1);
-      try {
-        const result = await apiCallApi.request(
-          {
-            authIndex: resolvedAuthIndex,
-            proxy_url: entry?.proxyUrl?.trim() || undefined,
-            method: 'POST',
-            url: endpoint,
-            header: headerObj,
-            data: JSON.stringify({
-              model,
-              messages: [{ role: 'user', content: 'Hi' }],
-              stream: false,
-              max_tokens: 5,
-            }),
-          },
-          { timeout: DEFAULT_TIMEOUT_MS }
-        );
-        if (result.statusCode < 200 || result.statusCode >= 300) {
-          throw new Error(getApiCallErrorMessage(result));
-        }
-        updateOpenaiStatus(idx, { state: 'success', message: '' });
-        return true;
-      } catch (err) {
-        updateOpenaiStatus(idx, {
-          state: 'error',
-          message: requestFailureMessage(err, messages),
-        });
-        return false;
-      } finally {
-        setInFlight((n) => n - 1);
-      }
-    },
-    [
-      apiKeyEntries,
-      authIndex,
-      baseUrl,
-      brand,
-      formHeaders,
-      messages,
-      models,
-      testModel,
-      updateOpenaiStatus,
-    ]
-  );
-
-  const runOpenAIAllKeys = useCallback(async (): Promise<void> => {
-    if (brand !== 'openaiCompatibility') return;
-    const entries = apiKeyEntries ?? [];
-    if (!entries.length) return;
-    await Promise.all(entries.map((_, idx) => runOpenAIKey(idx)));
-  }, [apiKeyEntries, brand, runOpenAIKey]);
-
-  const runCodex = useCallback(async (): Promise<void> => {
-    if (brand !== 'codex' && brand !== 'meta' && brand !== 'xai') return;
-
-    const trimmedBase = baseUrl.trim();
-    if (!trimmedBase) {
-      setCodexStatus({ state: 'error', message: messages.baseUrlRequired });
-      return;
+  const probe = async (
+    report: (status: ConnectivityStatus) => void,
+    entry?: ApiKeyEntryInput
+  ): Promise<boolean> => {
+    const protocol = PROTOCOLS[brand];
+    if (!protocol) return false;
+    const request = planProbe(protocol, args, entry);
+    if (typeof request === 'string') {
+      report({
+        state: 'error',
+        message:
+          messages[request === 'endpoint' ? 'endpointInvalid' : (`${request}Required` as const)],
+      });
+      return false;
     }
 
-    const endpoint = buildCodexResponsesEndpoint(trimmedBase);
-    if (!endpoint) {
-      setCodexStatus({ state: 'error', message: messages.endpointInvalid });
-      return;
-    }
-
-    const model = pickModel(testModel, models);
-    if (!model) {
-      setCodexStatus({ state: 'error', message: messages.modelRequired });
-      return;
-    }
-
-    const customHeaders = buildHeaderObject(formHeaders);
-    const explicitKey = (apiKey ?? '').trim();
-    const persistedKey = (fallbackApiKey ?? '').trim();
-    const hasAuthorization = hasHeader(customHeaders, 'authorization');
-    const resolvedKey = explicitKey || persistedKey;
-    const resolvedAuthIndex = (authIndex ?? '').trim() || undefined;
-
-    if (!resolvedKey && !hasAuthorization && !resolvedAuthIndex) {
-      setCodexStatus({ state: 'error', message: messages.apiKeyRequired });
-      return;
-    }
-
-    const headerObj: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...customHeaders,
-    };
-    if (!hasHeader(headerObj, 'authorization')) {
-      if (resolvedKey) {
-        headerObj.Authorization = `Bearer ${resolvedKey}`;
-      } else if (resolvedAuthIndex) {
-        headerObj.Authorization = 'Bearer $TOKEN$';
-      }
-    }
-
-    setCodexStatus({ state: 'loading', message: '' });
+    report({ state: 'loading', message: '' });
     setInFlight((n) => n + 1);
     try {
-      const result = await apiCallApi.request(
-        {
-          authIndex: resolvedAuthIndex,
-          proxy_url: proxyUrl?.trim() || undefined,
-          method: 'POST',
-          url: endpoint,
-          header: headerObj,
-          data: JSON.stringify({
-            model,
-            input: 'Hi',
-            stream: false,
-          }),
-        },
-        { timeout: DEFAULT_TIMEOUT_MS }
-      );
+      const result = await apiCallApi.request(request, { timeout: DEFAULT_TIMEOUT_MS });
       if (result.statusCode < 200 || result.statusCode >= 300) {
         throw new Error(getApiCallErrorMessage(result));
       }
-      setCodexStatus({ state: 'success', message: '' });
+      report({ state: 'success', message: '' });
+      return true;
     } catch (err) {
-      setCodexStatus({
-        state: 'error',
-        message: requestFailureMessage(err, messages),
-      });
+      report({ state: 'error', message: requestFailureMessage(err, messages) });
+      return false;
     } finally {
       setInFlight((n) => n - 1);
     }
-  }, [
-    apiKey,
-    authIndex,
-    baseUrl,
-    brand,
-    fallbackApiKey,
-    formHeaders,
-    messages,
-    models,
-    testModel,
-    proxyUrl,
-  ]);
+  };
 
-  const runGemini = useCallback(async (): Promise<void> => {
-    if (brand !== 'gemini' && brand !== 'interactions') return;
-
-    const model = pickModel(testModel, models);
-    if (!model) {
-      setGeminiStatus({ state: 'error', message: messages.modelRequired });
-      return;
-    }
-
-    const endpoint =
-      brand === 'interactions'
-        ? buildInteractionsEndpoint(baseUrl ?? '')
-        : buildGeminiGenerateContentEndpoint(baseUrl ?? '', model);
-    if (!endpoint) {
-      setGeminiStatus({ state: 'error', message: messages.endpointInvalid });
-      return;
-    }
-
-    const customHeaders = buildHeaderObject(formHeaders);
-    const explicitKey = (apiKey ?? '').trim();
-    const persistedKey = (fallbackApiKey ?? '').trim();
-    const hasApiKeyHeader = hasHeader(customHeaders, 'x-goog-api-key');
-    const resolvedKey = explicitKey || persistedKey;
-    const resolvedAuthIndex = (authIndex ?? '').trim() || undefined;
-
-    if (!resolvedKey && !hasApiKeyHeader && !resolvedAuthIndex) {
-      setGeminiStatus({ state: 'error', message: messages.apiKeyRequired });
-      return;
-    }
-
-    const headerObj: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...customHeaders,
-    };
-    if (!hasHeader(headerObj, 'x-goog-api-key')) {
-      if (resolvedKey) {
-        headerObj['x-goog-api-key'] = resolvedKey;
-      } else if (resolvedAuthIndex) {
-        headerObj['x-goog-api-key'] = '$TOKEN$';
-      }
-    }
-    if (brand === 'interactions' && !hasHeader(headerObj, 'api-revision')) {
-      headerObj['Api-Revision'] = INTERACTIONS_API_REVISION;
-    }
-
-    setGeminiStatus({ state: 'loading', message: '' });
-    setInFlight((n) => n + 1);
-    try {
-      const result = await apiCallApi.request(
-        {
-          authIndex: resolvedAuthIndex,
-          proxy_url: proxyUrl?.trim() || undefined,
-          method: 'POST',
-          url: endpoint,
-          header: headerObj,
-          data: JSON.stringify(
-            brand === 'interactions'
-              ? buildInteractionsProbePayload(model)
-              : {
-                  contents: [{ parts: [{ text: 'Hi' }] }],
-                  generationConfig: { maxOutputTokens: 8 },
-                }
-          ),
-        },
-        { timeout: DEFAULT_TIMEOUT_MS }
-      );
-      if (result.statusCode < 200 || result.statusCode >= 300) {
-        throw new Error(getApiCallErrorMessage(result));
-      }
-      setGeminiStatus({ state: 'success', message: '' });
-    } catch (err) {
-      setGeminiStatus({
-        state: 'error',
-        message: requestFailureMessage(err, messages),
-      });
-    } finally {
-      setInFlight((n) => n - 1);
-    }
-  }, [
-    apiKey,
-    authIndex,
-    baseUrl,
-    brand,
-    fallbackApiKey,
-    formHeaders,
-    messages,
-    models,
-    testModel,
-    proxyUrl,
-  ]);
-
-  const runClaude = useCallback(async (): Promise<void> => {
-    if (brand !== 'claude') return;
-
-    const endpoint = buildClaudeMessagesEndpoint(baseUrl ?? '');
-    if (!endpoint) {
-      setClaudeStatus({ state: 'error', message: messages.endpointInvalid });
-      return;
-    }
-    const model = pickModel(testModel, models);
-    if (!model) {
-      setClaudeStatus({ state: 'error', message: messages.modelRequired });
-      return;
-    }
-
-    const customHeaders = buildHeaderObject(formHeaders);
-    const explicitKey = (apiKey ?? '').trim();
-    const persistedKey = (fallbackApiKey ?? '').trim();
-    const headerKey = resolveBearerToken(customHeaders);
-    const hasApiKeyHeader = hasHeader(customHeaders, 'x-api-key');
-    const resolvedKey = explicitKey || persistedKey || headerKey;
-    const resolvedAuthIndex = (authIndex ?? '').trim() || undefined;
-
-    if (!resolvedKey && !hasApiKeyHeader && !resolvedAuthIndex) {
-      setClaudeStatus({ state: 'error', message: messages.apiKeyRequired });
-      return;
-    }
-
-    const headerObj: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...customHeaders,
-    };
-    if (!hasHeader(headerObj, 'anthropic-version')) {
-      headerObj['anthropic-version'] = DEFAULT_ANTHROPIC_VERSION;
-    }
-    if (!hasApiKeyHeader && resolvedKey) {
-      headerObj['x-api-key'] = resolvedKey;
-    } else if (!hasApiKeyHeader && resolvedAuthIndex) {
-      headerObj['x-api-key'] = '$TOKEN$';
-    }
-
-    setClaudeStatus({ state: 'loading', message: '' });
-    setInFlight((n) => n + 1);
-    try {
-      const result = await apiCallApi.request(
-        {
-          authIndex: resolvedAuthIndex,
-          proxy_url: proxyUrl?.trim() || undefined,
-          method: 'POST',
-          url: endpoint,
-          header: headerObj,
-          data: JSON.stringify({
-            model,
-            max_tokens: 8,
-            messages: [{ role: 'user', content: 'Hi' }],
-          }),
-        },
-        { timeout: DEFAULT_TIMEOUT_MS }
-      );
-      if (result.statusCode < 200 || result.statusCode >= 300) {
-        throw new Error(getApiCallErrorMessage(result));
-      }
-      setClaudeStatus({ state: 'success', message: '' });
-    } catch (err) {
-      setClaudeStatus({
-        state: 'error',
-        message: requestFailureMessage(err, messages),
-      });
-    } finally {
-      setInFlight((n) => n - 1);
-    }
-  }, [
-    apiKey,
-    authIndex,
-    baseUrl,
-    brand,
-    fallbackApiKey,
-    formHeaders,
-    messages,
-    models,
-    testModel,
-    proxyUrl,
-  ]);
+  const runOpenAIKey = async (idx: number) =>
+    brand === 'openaiCompatibility' &&
+    probe(
+      (value) =>
+        setOpenaiStatuses((prev) => {
+          const next = [...prev];
+          next[idx] = value;
+          return next;
+        }),
+      apiKeyEntries?.[idx]
+    );
 
   return {
     openaiStatuses,
-    codexStatus,
-    geminiStatus,
-    claudeStatus,
+    status,
     isTestingAny: inFlight > 0,
     runOpenAIKey,
-    runOpenAIAllKeys,
-    runCodex,
-    runGemini,
-    runClaude,
+    runOpenAIAllKeys: async () => {
+      await Promise.all((apiKeyEntries ?? []).map((_, idx) => runOpenAIKey(idx)));
+    },
+    run: async () => {
+      if (brand !== 'openaiCompatibility') await probe(setStatus);
+    },
   };
 }

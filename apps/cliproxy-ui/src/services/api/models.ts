@@ -6,26 +6,39 @@ import { apiClient } from './client';
 import { guardConfigConnection } from './configValue';
 import { normalizeModelList } from '@/utils/models';
 import { normalizeApiBase } from '@/utils/connection';
-import { apiCallApi, getApiCallErrorMessage } from './apiCall';
+import { apiCallApi, getApiCallErrorMessage, type ApiCallRequest } from './apiCall';
+import { bearerToken, hasHeader } from '@/utils/headers';
 import { isRecord } from '@/utils/helpers';
 
 const DEFAULT_CLAUDE_BASE_URL = 'https://api.anthropic.com';
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
 const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
-const CLAUDE_MODELS_IN_FLIGHT = new Map<string, Promise<ReturnType<typeof normalizeModelList>>>();
-const GEMINI_MODELS_IN_FLIGHT = new Map<string, Promise<ReturnType<typeof normalizeModelList>>>();
+const GEMINI_MAX_PAGES = 20;
 
-const buildRequestSignature = (
-  url: string,
-  headers: Record<string, string>,
-  authIndex?: string,
-  proxyUrl?: string
-) => {
-  const headerSignature = Object.entries(headers)
+type Models = ReturnType<typeof normalizeModelList>;
+const inFlight = new Map<string, Promise<Models>>();
+
+/** Concurrent identical discoveries share one upstream request. */
+const shareInFlight = async (request: ApiCallRequest, run: () => Promise<Models>) => {
+  const headers = Object.entries(request.header ?? {})
     .sort(([a], [b]) => a.toLowerCase().localeCompare(b.toLowerCase()))
     .map(([key, value]) => `${key}:${value}`)
     .join('|');
-  return JSON.stringify([url, headerSignature, authIndex ?? '', proxyUrl ?? '']);
+  const signature = JSON.stringify([
+    request.url,
+    headers,
+    request.authIndex ?? '',
+    request.proxy_url ?? '',
+  ]);
+  const existing = inFlight.get(signature);
+  if (existing) return existing;
+  const pending = run();
+  inFlight.set(signature, pending);
+  try {
+    return await pending;
+  } finally {
+    inFlight.delete(signature);
+  }
 };
 
 const buildModelsEndpoint = (baseUrl: string): string => {
@@ -68,305 +81,123 @@ const buildManagementModelsEndpoint = (baseUrl: string, config: unknown): string
   return new URL('/v1/models', `http://${host}:${port}`).href;
 };
 
-const buildClaudeModelsEndpoint = (baseUrl: string): string => {
-  const normalized = normalizeApiBase(baseUrl);
-  const fallback = normalized || DEFAULT_CLAUDE_BASE_URL;
-  let trimmed = fallback.replace(/\/+$/g, '');
-  trimmed = trimmed.replace(/\/v1\/models$/i, '');
-  trimmed = trimmed.replace(/\/v1(?:\/.*)?$/i, '');
-  return `${trimmed}/v1/models`;
+const buildVersionedModelsEndpoint = (baseUrl: string, fallback: string, version: string) => {
+  const base = (normalizeApiBase(baseUrl) || fallback).replace(/\/+$/g, '');
+  return `${base.replace(new RegExp(`/${version}(?:/.*)?$`, 'i'), '')}/${version}/models`;
 };
 
-const buildGeminiModelsEndpoint = (baseUrl: string): string => {
-  const normalized = normalizeApiBase(baseUrl);
-  const fallback = normalized || DEFAULT_GEMINI_BASE_URL;
-  let trimmed = fallback.replace(/\/+$/g, '');
-  trimmed = trimmed.replace(/\/v1beta\/models$/i, '');
-  trimmed = trimmed.replace(/\/v1beta(?:\/.*)?$/i, '');
-  return `${trimmed}/v1beta/models`;
+type DiscoveryArgs = [
+  baseUrl: string,
+  apiKey?: string,
+  headers?: Record<string, string>,
+  authIndex?: string,
+  proxyUrl?: string,
+];
+
+/** Sends the key in `keyHeader` unless the caller set that header; the proxy fills `$TOKEN$`. */
+const buildRequest = (
+  url: string,
+  keyHeader: string,
+  key: string | undefined,
+  [, , headers = {}, rawAuthIndex, proxyUrl]: DiscoveryArgs
+): ApiCallRequest => {
+  if (!url) throw new Error('Invalid base url');
+  const authIndex = rawAuthIndex?.trim() || undefined;
+  const header = { ...headers };
+  const credential = key || (authIndex && '$TOKEN$');
+  if (credential && !hasHeader(header, keyHeader)) {
+    header[keyHeader] = keyHeader === 'Authorization' ? `Bearer ${credential}` : credential;
+  }
+  return { authIndex, proxy_url: proxyUrl?.trim() || undefined, method: 'GET', url, header };
 };
 
-const stripGeminiModelResourceName = (value: string): string => {
-  const trimmed = String(value ?? '').trim();
-  if (!trimmed) return '';
-  return trimmed.replace(/^\/?models\//i, '');
+const send = async (request: ApiCallRequest, onResponse?: () => void): Promise<unknown> => {
+  const { header } = request;
+  const result = await apiCallApi.request({
+    ...request,
+    header: header && Object.keys(header).length ? header : undefined,
+  });
+  onResponse?.();
+  if (result.statusCode < 200 || result.statusCode >= 300) {
+    throw new Error(getApiCallErrorMessage(result));
+  }
+  return result.body ?? result.bodyText;
 };
 
-const hasHeader = (headers: Record<string, string>, name: string) => {
-  const target = name.toLowerCase();
-  return Object.keys(headers).some((key) => key.toLowerCase() === target);
-};
+const fetchList = async (request: ApiCallRequest, onResponse?: () => void) =>
+  normalizeModelList(await send(request, onResponse), { dedupe: true });
 
-const resolveBearerTokenFromAuthorization = (headers: Record<string, string>): string => {
-  const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === 'authorization');
-  if (!entry) return '';
-  const value = String(entry[1] ?? '').trim();
-  if (!value) return '';
-  const match = value.match(/^Bearer\s+(.+)$/i);
-  return match?.[1]?.trim() || '';
+const fetchGeminiPages = async (request: ApiCallRequest) => {
+  const models = new Map<string, Models[number]>();
+  let pageToken = '';
+  for (let page = 0; page < GEMINI_MAX_PAGES; page += 1) {
+    const url = new URL(request.url);
+    if (pageToken) url.searchParams.set('pageToken', pageToken);
+    const payload = await send({ ...request, url: url.toString() });
+    for (const model of normalizeModelList(payload, { dedupe: false })) {
+      const name = String(model.name ?? '')
+        .trim()
+        .replace(/^\/?models\//i, '');
+      const key = name.toLowerCase();
+      if (!key || models.has(key)) continue;
+      models.set(key, {
+        ...model,
+        name,
+        ...(model.alias?.trim() === name ? { alias: undefined } : {}),
+      });
+    }
+    pageToken =
+      isRecord(payload) && typeof payload.nextPageToken === 'string' ? payload.nextPageToken : '';
+    if (!pageToken) break;
+  }
+  return [...models.values()];
 };
 
 export const modelsApi = {
-  /**
-   * Fetch available models from /v1/models endpoint (for system info page)
-   */
+  /** Models served by this proxy, for the system page. */
   async fetchModels(baseUrl: string, apiKey?: string, headers: Record<string, string> = {}) {
     if (!buildV1ModelsEndpoint(baseUrl)) throw new Error('Invalid base url');
     const assertConnection = guardConfigConnection();
     const config = await apiClient.get<unknown>('/config');
     assertConnection();
-    const endpoint = buildManagementModelsEndpoint(baseUrl, config);
-    const resolvedHeaders = { ...headers };
-    if (apiKey && !hasHeader(resolvedHeaders, 'authorization')) {
-      resolvedHeaders.Authorization = `Bearer ${apiKey}`;
-    }
-    const result = await apiCallApi.request({
-      method: 'GET',
-      url: endpoint,
-      proxy_url: 'direct',
-      header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
-    });
-    assertConnection();
-    if (result.statusCode < 200 || result.statusCode >= 300) {
-      throw new Error(getApiCallErrorMessage(result));
-    }
-    return normalizeModelList(result.body ?? result.bodyText, { dedupe: true });
-  },
-
-  /**
-   * Fetch models from /v1/models endpoint via api-call.
-   * Useful when the configured baseUrl is the upstream host root (e.g. https://api.example.com).
-   */
-  async fetchV1ModelsViaApiCall(
-    baseUrl: string,
-    apiKey?: string,
-    headers: Record<string, string> = {},
-    authIndex?: string,
-    proxyUrl?: string
-  ) {
-    const endpoint = buildV1ModelsEndpoint(baseUrl);
-    if (!endpoint) {
-      throw new Error('Invalid base url');
-    }
-
-    const trimmedAuthIndex = authIndex?.trim() || undefined;
-    const resolvedHeaders = { ...headers };
-    if (apiKey && !hasHeader(resolvedHeaders, 'authorization')) {
-      resolvedHeaders.Authorization = `Bearer ${apiKey}`;
-    } else if (trimmedAuthIndex && !hasHeader(resolvedHeaders, 'authorization')) {
-      resolvedHeaders.Authorization = 'Bearer $TOKEN$';
-    }
-
-    const result = await apiCallApi.request({
-      authIndex: trimmedAuthIndex,
-      proxy_url: proxyUrl?.trim() || undefined,
-      method: 'GET',
-      url: endpoint,
-      header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
-    });
-
-    if (result.statusCode < 200 || result.statusCode >= 300) {
-      throw new Error(getApiCallErrorMessage(result));
-    }
-
-    const payload = result.body ?? result.bodyText;
-    return normalizeModelList(payload, { dedupe: true });
-  },
-
-  /**
-   * Fetch models from /models endpoint via api-call (for OpenAI provider discovery)
-   */
-  async fetchModelsViaApiCall(
-    baseUrl: string,
-    apiKey?: string,
-    headers: Record<string, string> = {},
-    authIndex?: string,
-    proxyUrl?: string
-  ) {
-    const endpoint = buildModelsEndpoint(baseUrl);
-    if (!endpoint) {
-      throw new Error('Invalid base url');
-    }
-
-    const trimmedAuthIndex = authIndex?.trim() || undefined;
-    const resolvedHeaders = { ...headers };
-    if (apiKey && !hasHeader(resolvedHeaders, 'authorization')) {
-      resolvedHeaders.Authorization = `Bearer ${apiKey}`;
-    } else if (trimmedAuthIndex && !hasHeader(resolvedHeaders, 'authorization')) {
-      resolvedHeaders.Authorization = 'Bearer $TOKEN$';
-    }
-
-    const result = await apiCallApi.request({
-      authIndex: trimmedAuthIndex,
-      proxy_url: proxyUrl?.trim() || undefined,
-      method: 'GET',
-      url: endpoint,
-      header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
-    });
-
-    if (result.statusCode < 200 || result.statusCode >= 300) {
-      throw new Error(getApiCallErrorMessage(result));
-    }
-
-    const payload = result.body ?? result.bodyText;
-    return normalizeModelList(payload, { dedupe: true });
-  },
-
-  /**
-   * Fetch Claude models from /v1/models via api-call.
-   * Anthropic requires `x-api-key` and `anthropic-version` headers.
-   */
-  async fetchClaudeModelsViaApiCall(
-    baseUrl: string,
-    apiKey?: string,
-    headers: Record<string, string> = {},
-    authIndex?: string,
-    proxyUrl?: string
-  ) {
-    const endpoint = buildClaudeModelsEndpoint(baseUrl);
-    if (!endpoint) {
-      throw new Error('Invalid base url');
-    }
-
-    const trimmedAuthIndex = authIndex?.trim() || undefined;
-    const resolvedHeaders = { ...headers };
-    let resolvedApiKey = String(apiKey ?? '').trim();
-    if (!resolvedApiKey && !hasHeader(resolvedHeaders, 'x-api-key')) {
-      resolvedApiKey = resolveBearerTokenFromAuthorization(resolvedHeaders);
-    }
-
-    if (resolvedApiKey && !hasHeader(resolvedHeaders, 'x-api-key')) {
-      resolvedHeaders['x-api-key'] = resolvedApiKey;
-    } else if (trimmedAuthIndex && !hasHeader(resolvedHeaders, 'x-api-key')) {
-      resolvedHeaders['x-api-key'] = '$TOKEN$';
-    }
-    if (!hasHeader(resolvedHeaders, 'anthropic-version')) {
-      resolvedHeaders['anthropic-version'] = DEFAULT_ANTHROPIC_VERSION;
-    }
-
-    const signature = buildRequestSignature(
-      endpoint,
-      resolvedHeaders,
-      trimmedAuthIndex,
-      proxyUrl?.trim() || undefined
+    const url = buildManagementModelsEndpoint(baseUrl, config);
+    return fetchList(
+      buildRequest(url, 'Authorization', apiKey, [baseUrl, apiKey, headers, undefined, 'direct']),
+      assertConnection
     );
-    const existing = CLAUDE_MODELS_IN_FLIGHT.get(signature);
-    if (existing) return existing;
-
-    const request = (async () => {
-      const result = await apiCallApi.request({
-        authIndex: trimmedAuthIndex,
-        proxy_url: proxyUrl?.trim() || undefined,
-        method: 'GET',
-        url: endpoint,
-        header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
-      });
-
-      if (result.statusCode < 200 || result.statusCode >= 300) {
-        throw new Error(getApiCallErrorMessage(result));
-      }
-
-      const payload = result.body ?? result.bodyText;
-      return normalizeModelList(payload, { dedupe: true });
-    })();
-
-    CLAUDE_MODELS_IN_FLIGHT.set(signature, request);
-    try {
-      return await request;
-    } finally {
-      CLAUDE_MODELS_IN_FLIGHT.delete(signature);
-    }
   },
 
-  /**
-   * Fetch Gemini models from /v1beta/models via api-call.
-   * Gemini API accepts API key via query param or `x-goog-api-key` header.
-   */
-  async fetchGeminiModelsViaApiCall(
-    baseUrl: string,
-    apiKey?: string,
-    headers: Record<string, string> = {},
-    authIndex?: string,
-    proxyUrl?: string
-  ) {
-    const endpoint = buildGeminiModelsEndpoint(baseUrl);
-    if (!endpoint) {
-      throw new Error('Invalid base url');
-    }
+  /** For a base URL that is the upstream host root, such as https://api.example.com. */
+  async fetchV1ModelsViaApiCall(...args: DiscoveryArgs) {
+    return fetchList(buildRequest(buildV1ModelsEndpoint(args[0]), 'Authorization', args[1], args));
+  },
 
-    const trimmedAuthIndex = authIndex?.trim() || undefined;
-    const resolvedHeaders = { ...headers };
-    const resolvedApiKey = String(apiKey ?? '').trim();
-    if (resolvedApiKey && !hasHeader(resolvedHeaders, 'x-goog-api-key')) {
-      resolvedHeaders['x-goog-api-key'] = resolvedApiKey;
-    } else if (trimmedAuthIndex && !hasHeader(resolvedHeaders, 'x-goog-api-key')) {
-      resolvedHeaders['x-goog-api-key'] = '$TOKEN$';
-    }
+  /** For OpenAI-compatible providers, whose base URL already includes the version. */
+  async fetchModelsViaApiCall(...args: DiscoveryArgs) {
+    return fetchList(buildRequest(buildModelsEndpoint(args[0]), 'Authorization', args[1], args));
+  },
 
-    const signature = buildRequestSignature(
-      endpoint,
-      resolvedHeaders,
-      trimmedAuthIndex,
-      proxyUrl?.trim() || undefined
+  async fetchClaudeModelsViaApiCall(...args: DiscoveryArgs) {
+    const [baseUrl, apiKey, headers = {}] = args;
+    const request = buildRequest(
+      buildVersionedModelsEndpoint(baseUrl, DEFAULT_CLAUDE_BASE_URL, 'v1'),
+      'x-api-key',
+      String(apiKey ?? '').trim() || bearerToken(headers),
+      args
     );
-    const existing = GEMINI_MODELS_IN_FLIGHT.get(signature);
-    if (existing) return existing;
-
-    const request = (async () => {
-      const seen = new Set<string>();
-      const collected: ReturnType<typeof normalizeModelList> = [];
-      let pageToken = '';
-
-      for (let page = 0; page < 20; page += 1) {
-        const url = new URL(endpoint);
-        if (pageToken) {
-          url.searchParams.set('pageToken', pageToken);
-        }
-
-        const result = await apiCallApi.request({
-          authIndex: trimmedAuthIndex,
-          proxy_url: proxyUrl?.trim() || undefined,
-          method: 'GET',
-          url: url.toString(),
-          header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
-        });
-
-        if (result.statusCode < 200 || result.statusCode >= 300) {
-          throw new Error(getApiCallErrorMessage(result));
-        }
-
-        const payload = result.body ?? result.bodyText;
-        const normalized = normalizeModelList(payload, { dedupe: false });
-        normalized.forEach((model) => {
-          const name = stripGeminiModelResourceName(model.name);
-          const key = (name || '').toLowerCase();
-          if (!key || seen.has(key)) return;
-          seen.add(key);
-          const resolved = { ...model, name };
-          if (resolved.alias && resolved.alias.trim() === name) {
-            resolved.alias = undefined;
-          }
-          collected.push(resolved);
-        });
-
-        const nextToken =
-          isRecord(payload) && typeof payload.nextPageToken === 'string'
-            ? payload.nextPageToken
-            : '';
-        if (!nextToken) {
-          break;
-        }
-        pageToken = nextToken;
-      }
-
-      return collected;
-    })();
-
-    GEMINI_MODELS_IN_FLIGHT.set(signature, request);
-    try {
-      return await request;
-    } finally {
-      GEMINI_MODELS_IN_FLIGHT.delete(signature);
+    if (!hasHeader(request.header, 'anthropic-version')) {
+      request.header = { ...request.header, 'anthropic-version': DEFAULT_ANTHROPIC_VERSION };
     }
+    return shareInFlight(request, () => fetchList(request));
+  },
+
+  async fetchGeminiModelsViaApiCall(...args: DiscoveryArgs) {
+    const request = buildRequest(
+      buildVersionedModelsEndpoint(args[0], DEFAULT_GEMINI_BASE_URL, 'v1beta'),
+      'x-goog-api-key',
+      String(args[1] ?? '').trim(),
+      args
+    );
+    return shareInFlight(request, () => fetchGeminiPages(request));
   },
 };

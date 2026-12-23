@@ -65,33 +65,17 @@ export function useModelDiscovery(args: UseModelDiscoveryArgs): UseModelDiscover
       const baseHeaders = buildHeaderObject(formHeaders);
       const resolvedAuthIndex = (authIndex ?? '').trim() || undefined;
       let next: ModelInfo[] = [];
-      if (brand === 'gemini' || brand === 'interactions') {
+      const fetchForBrand = {
+        gemini: modelsApi.fetchGeminiModelsViaApiCall,
+        interactions: modelsApi.fetchGeminiModelsViaApiCall,
+        codex: modelsApi.fetchV1ModelsViaApiCall,
+        meta: modelsApi.fetchV1ModelsViaApiCall,
+        xai: modelsApi.fetchV1ModelsViaApiCall,
+        claude: modelsApi.fetchClaudeModelsViaApiCall,
+      }[brand as string];
+      if (fetchForBrand) {
         const key = (apiKey ?? '').trim() || (fallbackApiKey ?? '').trim();
-        next = await modelsApi.fetchGeminiModelsViaApiCall(
-          baseUrl,
-          key,
-          baseHeaders,
-          resolvedAuthIndex,
-          proxyUrl
-        );
-      } else if (brand === 'codex' || brand === 'meta' || brand === 'xai') {
-        const key = (apiKey ?? '').trim() || (fallbackApiKey ?? '').trim();
-        next = await modelsApi.fetchV1ModelsViaApiCall(
-          baseUrl,
-          key,
-          baseHeaders,
-          resolvedAuthIndex,
-          proxyUrl
-        );
-      } else if (brand === 'claude') {
-        const key = (apiKey ?? '').trim() || (fallbackApiKey ?? '').trim();
-        next = await modelsApi.fetchClaudeModelsViaApiCall(
-          baseUrl,
-          key,
-          baseHeaders,
-          resolvedAuthIndex,
-          proxyUrl
-        );
+        next = await fetchForBrand(baseUrl, key, baseHeaders, resolvedAuthIndex, proxyUrl);
       } else if (brand === 'openaiCompatibility') {
         const firstEntry = (apiKeyEntries ?? []).find(
           (e) =>

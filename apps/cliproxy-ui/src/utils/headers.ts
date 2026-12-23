@@ -41,3 +41,13 @@ export function hasHeader(
   const target = name.toLowerCase();
   return Object.keys(headers).some((key) => key.toLowerCase() === target);
 }
+
+export const bearerToken = (headers: Record<string, string>): string => {
+  const value = Object.entries(headers).find(([key]) => key.toLowerCase() === 'authorization')?.[1];
+  return (
+    String(value ?? '')
+      .trim()
+      .match(/^Bearer\s+(.+)$/i)?.[1]
+      ?.trim() ?? ''
+  );
+};

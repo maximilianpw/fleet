@@ -475,14 +475,7 @@ export function BaseProviderForm({
         : 'ready';
   const actualApiKeyEntries = form.apiKeyEntries ?? [];
   const supportsModelImage = brand === 'openaiCompatibility';
-  const singleConnectivity =
-    brand === 'codex' || brand === 'meta' || brand === 'xai'
-      ? { status: connectivity.codexStatus, run: connectivity.runCodex }
-      : brand === 'gemini' || brand === 'interactions'
-        ? { status: connectivity.geminiStatus, run: connectivity.runGemini }
-        : isClaudeLikeBrand(brand)
-          ? { status: connectivity.claudeStatus, run: connectivity.runClaude }
-          : null;
+  const singleConnectivity = brand !== 'openaiCompatibility' && discovery.available;
 
   const updateModelEntry = (idx: number, patch: Partial<ModelEntryInput>) => {
     updateField(
@@ -689,25 +682,25 @@ export function BaseProviderForm({
                   type="button"
                   className={styles.connectivityBtn}
                   disabled={mutating || connectivity.isTestingAny}
-                  onClick={() => void singleConnectivity.run()}
+                  onClick={() => void connectivity.run()}
                 >
-                  {singleConnectivity.status.state === 'loading' ? (
+                  {connectivity.status.state === 'loading' ? (
                     <span className={`${styles.statusIcon} ${styles.statusIconLoading}`}>
                       <IconLoader2 size={14} />
                     </span>
                   ) : null}
                   <span>{t('providersPage.connectivity.test')}</span>
                 </button>
-                <ConnectivityStatusIcon state={singleConnectivity.status.state} />
-                {singleConnectivity.status.state === 'success' ? (
+                <ConnectivityStatusIcon state={connectivity.status.state} />
+                {connectivity.status.state === 'success' ? (
                   <span className={styles.connectivityHintSuccess}>
                     {t('providersPage.connectivity.success')}
                   </span>
                 ) : null}
               </div>
             ) : null}
-            {singleConnectivity?.status.state === 'error' ? (
-              <div className={styles.connectivityError}>{singleConnectivity.status.message}</div>
+            {connectivity.status.state === 'error' ? (
+              <div className={styles.connectivityError}>{connectivity.status.message}</div>
             ) : null}
           </div>
         ) : null}
