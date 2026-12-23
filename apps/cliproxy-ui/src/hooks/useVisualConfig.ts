@@ -2,6 +2,7 @@ import { useCallback, useMemo, useReducer } from 'react';
 import { isMap, isScalar, isSeq, parse as parseYaml, parseDocument } from 'yaml';
 import type { Node, Pair, YAMLMap, YAMLSeq } from 'yaml';
 import type {
+  StreamingConfig,
   DisableImageGenerationMode,
   PluginStoreAuthApplyTo,
   PluginStoreAuthRule,
@@ -19,7 +20,6 @@ import type {
 import { DEFAULT_VISUAL_VALUES } from '@/types/visualConfig';
 import { assertConfigListsUnchanged, ConfigDraftConflictError } from '@/services/api/configPatch';
 import {
-  ADDITION_FIELDS,
   ICE_KEY,
   readVisualAdditions,
   writeVisualAdditions,
@@ -28,7 +28,6 @@ import {
 } from '@/features/config/visualConfigAdditions';
 
 import {
-  SERVER_FIELDS,
   readVisualServer,
   writeVisualServer,
   validateVisualServer,
@@ -39,23 +38,8 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-function parseApiKeysText(raw: unknown): string {
-  if (!Array.isArray(raw)) return '';
-
-  const keys: string[] = [];
-  for (const item of raw) {
-    const key = typeof item === 'string' ? item.trim() : '';
-    if (key) keys.push(key);
-  }
-  return keys.join('\n');
-}
-
 type YamlDocument = ReturnType<typeof parseDocument>;
 type YamlPath = string[];
-
-function docHas(doc: YamlDocument, path: YamlPath): boolean {
-  return doc.hasIn(path);
-}
 
 function ensureMapInDoc(doc: YamlDocument, path: YamlPath): void {
   const existing = doc.getIn(path, true);
@@ -76,84 +60,48 @@ function deletePathInDoc(doc: YamlDocument, path: YamlPath): void {
   if (path.length > 1) deleteIfMapEmpty(doc, path.slice(0, -1));
 }
 
-function setBooleanInDoc(doc: YamlDocument, path: YamlPath, value: boolean): void {
+function setInDoc(doc: YamlDocument, path: YamlPath, value: unknown): void {
   // Callers only write dirty fields. Explicit false must override backend defaults
   // even when the original document omitted the key (for example, ws-auth).
   doc.setIn(path, value);
 }
 
-function setStringInDoc(doc: YamlDocument, path: YamlPath, value: unknown): void {
-  const safe = typeof value === 'string' ? value : '';
-  const trimmed = safe.trim();
-  if (trimmed !== '') {
-    doc.setIn(path, safe);
-    return;
-  }
+function setStringInDoc(doc: YamlDocument, path: YamlPath, value: string): void {
+  if (value.trim()) doc.setIn(path, value);
   // Preserve existing empty-string keys to avoid dropping template blocks/comments.
-  // Only keep the key when it already exists in the YAML.
-  if (docHas(doc, path)) {
-    doc.setIn(path, '');
-  }
+  else if (doc.hasIn(path)) doc.setIn(path, '');
 }
 
 function setStringListInDoc(doc: YamlDocument, path: YamlPath, values: string[]): void {
-  const nextValues = values.map((value) => value.trim()).filter(Boolean);
-  if (nextValues.length > 0) {
-    doc.setIn(path, nextValues);
-    return;
-  }
-  if (docHas(doc, path)) deletePathInDoc(doc, path);
+  const next = parseStringList(values);
+  if (next.length > 0) doc.setIn(path, next);
+  else if (doc.hasIn(path)) deletePathInDoc(doc, path);
 }
 
-function setIntFromStringInDoc(doc: YamlDocument, path: YamlPath, value: unknown): void {
-  const safe = typeof value === 'string' ? value : '';
-  const trimmed = safe.trim();
-  if (trimmed === '') {
-    if (docHas(doc, path)) deletePathInDoc(doc, path);
-    return;
-  }
-
-  if (!/^-?\d+$/.test(trimmed)) {
-    return;
-  }
-
-  const parsed = Number(trimmed);
-  if (Number.isSafeInteger(parsed)) {
-    doc.setIn(path, parsed);
-    return;
+function setIntFromStringInDoc(doc: YamlDocument, path: YamlPath, value: string): void {
+  if (!value.trim()) {
+    if (doc.hasIn(path)) deletePathInDoc(doc, path);
+  } else if (!getIntegerError(value)) {
+    doc.setIn(path, Number(value));
   }
 }
 
-function setDisableImageGenerationInDoc(
-  doc: YamlDocument,
-  path: YamlPath,
-  value: DisableImageGenerationMode
-): void {
-  if (value === 'chat' || value === 'passthrough') {
-    doc.setIn(path, value);
-    return;
-  }
-
-  if (value === 'true') {
-    doc.setIn(path, true);
-    return;
-  }
-
-  if (docHas(doc, path)) doc.setIn(path, false);
+/** Unlike the setters above, an emptied list leaves its (possibly empty) parent in place. */
+function setListOrDeleteInDoc(doc: YamlDocument, path: YamlPath, items: unknown[]): void {
+  if (items.length > 0) doc.setIn(path, items);
+  else if (doc.hasIn(path)) doc.deleteIn(path);
 }
 
-const PAYLOAD_DIRTY_FIELDS = [
-  'payloadDefaultRules',
-  'payloadDefaultRawRules',
-  'payloadOverrideRules',
-  'payloadOverrideRawRules',
-  'payloadFilterRules',
+const PAYLOAD_FIELDS = [
+  { field: 'payloadDefaultRules', section: 'default' },
+  { field: 'payloadDefaultRawRules', section: 'default-raw' },
+  { field: 'payloadOverrideRules', section: 'override' },
+  { field: 'payloadOverrideRawRules', section: 'override-raw' },
+  { field: 'payloadFilterRules', section: 'filter' },
 ] as const;
 
-const PAYLOAD_SECTIONS = ['default', 'default-raw', 'override', 'override-raw', 'filter'] as const;
-
 function hasPayloadDirtyFields(dirtyFields: Set<string>): boolean {
-  return PAYLOAD_DIRTY_FIELDS.some((field) => dirtyFields.has(field));
+  return PAYLOAD_FIELDS.some(({ field }) => dirtyFields.has(field));
 }
 
 function getIntegerError(value: string): 'integer' | undefined {
@@ -167,20 +115,11 @@ function getNonNegativeIntegerError(value: string): 'non_negative_integer' | und
   return Number(value.trim()) >= 0 ? undefined : 'non_negative_integer';
 }
 
-function getPortError(value: string): 'port_range' | undefined {
+function getRangeError<E extends string>(value: string, max: number, error: E): E | undefined {
   const trimmed = value.trim();
   if (!trimmed) return undefined;
-  if (!/^\d+$/.test(trimmed)) return 'port_range';
-  const parsed = Number(trimmed);
-  return parsed >= 1 && parsed <= 65535 ? undefined : 'port_range';
-}
-
-function getRedisRetentionError(value: string): 'integer_range_1_3600' | undefined {
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  if (!/^\d+$/.test(trimmed)) return 'integer_range_1_3600';
-  const parsed = Number(trimmed);
-  return parsed >= 1 && parsed <= 3600 ? undefined : 'integer_range_1_3600';
+  const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : 0;
+  return parsed >= 1 && parsed <= max ? undefined : error;
 }
 
 export function getVisualConfigValidationErrors(
@@ -190,10 +129,14 @@ export function getVisualConfigValidationErrors(
   return {
     ...validateVisualAdditions(values, dirtyFields),
     ...validateVisualServer(values),
-    port: getPortError(values.port),
+    port: getRangeError(values.port, 65535, 'port_range'),
     errorLogsMaxFiles: getNonNegativeIntegerError(values.errorLogsMaxFiles),
     logsMaxTotalSizeMb: getNonNegativeIntegerError(values.logsMaxTotalSizeMb),
-    redisUsageQueueRetentionSeconds: getRedisRetentionError(values.redisUsageQueueRetentionSeconds),
+    redisUsageQueueRetentionSeconds: getRangeError(
+      values.redisUsageQueueRetentionSeconds,
+      3600,
+      'integer_range_1_3600'
+    ),
     requestRetry: getNonNegativeIntegerError(values.requestRetry),
     maxRetryCredentials: getIntegerError(values.maxRetryCredentials),
     maxRetryInterval: getIntegerError(values.maxRetryInterval),
@@ -249,144 +192,21 @@ function hasPayloadParamValidationErrors(rules: PayloadRule[]): boolean {
   );
 }
 
-function deepClone<T>(value: T): T {
-  if (typeof structuredClone === 'function') return structuredClone(value);
-  return JSON.parse(JSON.stringify(value)) as T;
-}
-
-function arePayloadModelEntriesEqual(
-  left: PayloadRule['models'],
-  right: PayloadRule['models']
-): boolean {
+/** Structural equality where an absent list equals an empty one. */
+function isEqual(left: unknown, right: unknown, ignoreIds = false): boolean {
   if (left === right) return true;
-  if (left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i += 1) {
-    const a = left[i];
-    const b = right[i];
-    if (!a || !b) return false;
-    if (
-      a.id !== b.id ||
-      a.name !== b.name ||
-      a.protocol !== b.protocol ||
-      a.fromProtocol !== b.fromProtocol
-    ) {
-      return false;
-    }
-    if (!arePayloadHeaderEntriesEqual(a.headers, b.headers)) return false;
-    if (!arePayloadParamEntriesEqual(a.match ?? [], b.match ?? [])) return false;
-    if (!arePayloadParamEntriesEqual(a.notMatch ?? [], b.notMatch ?? [])) return false;
-    if (!areStringArraysEqual(a.exist, b.exist)) return false;
-    if (!areStringArraysEqual(a.notExist, b.notExist)) return false;
+  if (Array.isArray(left ?? right) && Array.isArray(right ?? left)) {
+    const [a, b] = [left ?? [], right ?? []] as unknown[][];
+    return a.length === b.length && a.every((item, index) => isEqual(item, b[index], ignoreIds));
   }
-  return true;
-}
-
-function arePayloadParamEntriesEqual(
-  left: PayloadRule['params'],
-  right: PayloadRule['params']
-): boolean {
-  if (left === right) return true;
-  if (left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i += 1) {
-    const a = left[i];
-    const b = right[i];
-    if (!a || !b) return false;
-    if (a.id !== b.id || a.path !== b.path || a.valueType !== b.valueType || a.value !== b.value) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function arePayloadHeaderEntriesEqual(
-  left: PayloadHeaderEntry[] | undefined,
-  right: PayloadHeaderEntry[] | undefined
-): boolean {
-  const leftEntries = left ?? [];
-  const rightEntries = right ?? [];
-  if (leftEntries === rightEntries) return true;
-  if (leftEntries.length !== rightEntries.length) return false;
-  for (let i = 0; i < leftEntries.length; i += 1) {
-    const a = leftEntries[i];
-    const b = rightEntries[i];
-    if (!a || !b) return false;
-    if (a.id !== b.id || a.name !== b.name || a.value !== b.value) return false;
-  }
-  return true;
-}
-
-function areStringArraysEqual(left: string[] | undefined, right: string[] | undefined): boolean {
-  const leftItems = left ?? [];
-  const rightItems = right ?? [];
-  if (leftItems === rightItems) return true;
-  if (leftItems.length !== rightItems.length) return false;
-  for (let i = 0; i < leftItems.length; i += 1) {
-    if (leftItems[i] !== rightItems[i]) return false;
-  }
-  return true;
-}
-
-function arePluginStoreAuthRulesEqual(
-  left: PluginStoreAuthRule[] | undefined,
-  right: PluginStoreAuthRule[] | undefined
-): boolean {
-  const leftItems = left ?? [];
-  const rightItems = right ?? [];
-  if (leftItems === rightItems) return true;
-  if (leftItems.length !== rightItems.length) return false;
-  for (let i = 0; i < leftItems.length; i += 1) {
-    const a = leftItems[i];
-    const b = rightItems[i];
-    if (!a || !b) return false;
-    if (
-      a.match !== b.match ||
-      a.type !== b.type ||
-      a.tokenEnv !== b.tokenEnv ||
-      a.usernameEnv !== b.usernameEnv ||
-      a.passwordEnv !== b.passwordEnv ||
-      a.headerName !== b.headerName ||
-      a.headerValueEnv !== b.headerValueEnv ||
-      a.allowInsecure !== b.allowInsecure
-    ) {
-      return false;
-    }
-    if (!areStringArraysEqual(a.applyTo, b.applyTo)) return false;
-  }
-  return true;
-}
-
-function arePayloadRulesEqual(left: PayloadRule[], right: PayloadRule[]): boolean {
-  if (left === right) return true;
-  if (left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i += 1) {
-    const a = left[i];
-    const b = right[i];
-    if (!a || !b) return false;
-    if (a.id !== b.id) return false;
-    if (!arePayloadModelEntriesEqual(a.models, b.models)) return false;
-    if (!arePayloadParamEntriesEqual(a.params, b.params)) return false;
-  }
-  return true;
-}
-
-function arePayloadFilterRulesEqual(
-  left: PayloadFilterRule[],
-  right: PayloadFilterRule[]
-): boolean {
-  if (left === right) return true;
-  if (left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i += 1) {
-    const a = left[i];
-    const b = right[i];
-    if (!a || !b) return false;
-    if (a.id !== b.id) return false;
-    if (!arePayloadModelEntriesEqual(a.models, b.models)) return false;
-    if (a.params.length !== b.params.length) return false;
-    for (let j = 0; j < a.params.length; j += 1) {
-      if (a.params[j] !== b.params[j]) return false;
-    }
-  }
-  return true;
+  const [a, b] = [asRecord(left), asRecord(right)];
+  return (
+    a !== null &&
+    b !== null &&
+    Object.keys({ ...a, ...b }).every(
+      (key) => (ignoreIds && key === 'id') || isEqual(a[key], b[key], ignoreIds)
+    )
+  );
 }
 
 function parsePayloadParamValue(raw: unknown): { valueType: PayloadParamValueType; value: string } {
@@ -522,39 +342,40 @@ function parsePluginStoreAuthApplyTo(raw: unknown): PluginStoreAuthApplyTo[] {
     );
 }
 
+const PLUGIN_STORE_AUTH_TEXT_KEYS = {
+  tokenEnv: 'token-env',
+  usernameEnv: 'username-env',
+  passwordEnv: 'password-env',
+  headerName: 'header-name',
+  headerValueEnv: 'header-value-env',
+} as const;
+const PLUGIN_STORE_AUTH_TEXT = Object.entries(PLUGIN_STORE_AUTH_TEXT_KEYS) as Array<
+  [keyof typeof PLUGIN_STORE_AUTH_TEXT_KEYS, string]
+>;
+
 function parsePluginStoreAuthRules(raw: unknown): PluginStoreAuthRule[] {
   if (!Array.isArray(raw)) return [];
-  return raw
-    .map((item, index): PluginStoreAuthRule | null => {
-      const record = asRecord(item);
-      if (!record) return null;
-      const match = typeof record.match === 'string' ? record.match : '';
-      const rule: PluginStoreAuthRule = {
-        id: `plugin-store-auth-${index}`,
-        match,
-        applyTo: parsePluginStoreAuthApplyTo(record['apply-to'] ?? record.apply_to),
-        type: parsePluginStoreAuthType(record.type),
-        tokenEnv: typeof record['token-env'] === 'string' ? record['token-env'] : '',
-        usernameEnv: typeof record['username-env'] === 'string' ? record['username-env'] : '',
-        passwordEnv: typeof record['password-env'] === 'string' ? record['password-env'] : '',
-        headerName: typeof record['header-name'] === 'string' ? record['header-name'] : '',
-        headerValueEnv:
-          typeof record['header-value-env'] === 'string' ? record['header-value-env'] : '',
-        allowInsecure: Boolean(record['allow-insecure'] ?? record.allow_insecure),
-      };
-      return rule.match.trim() ||
-        rule.type !== 'none' ||
-        rule.applyTo.length > 0 ||
-        rule.tokenEnv.trim() ||
-        rule.usernameEnv.trim() ||
-        rule.passwordEnv.trim() ||
-        rule.headerName.trim() ||
-        rule.headerValueEnv.trim() ||
-        rule.allowInsecure
-        ? rule
-        : null;
-    })
-    .filter((rule): rule is PluginStoreAuthRule => Boolean(rule));
+  return raw.flatMap((item, index) => {
+    const record = asRecord(item);
+    if (!record) return [];
+    const rule = {
+      id: `plugin-store-auth-${index}`,
+      match: text.read(record.match),
+      applyTo: parsePluginStoreAuthApplyTo(record['apply-to'] ?? record.apply_to),
+      type: parsePluginStoreAuthType(record.type),
+      ...Object.fromEntries(
+        PLUGIN_STORE_AUTH_TEXT.map(([key, yamlKey]) => [key, text.read(record[yamlKey])])
+      ),
+      allowInsecure: Boolean(record['allow-insecure'] ?? record.allow_insecure),
+    } as PluginStoreAuthRule;
+    const filled =
+      rule.match.trim() ||
+      rule.type !== 'none' ||
+      rule.applyTo.length > 0 ||
+      PLUGIN_STORE_AUTH_TEXT.some(([key]) => rule[key].trim()) ||
+      rule.allowInsecure;
+    return filled ? [rule] : [];
+  });
 }
 
 function parsePayloadModelEntries(raw: unknown, idPrefix: string): PayloadRule['models'] {
@@ -581,67 +402,43 @@ function parsePayloadModelEntries(raw: unknown, idPrefix: string): PayloadRule['
   });
 }
 
-function parsePayloadRules(rules: unknown): PayloadRule[] {
+function parseRules<P>(
+  rules: unknown,
+  kind: '' | 'raw-' | 'filter-',
+  parseParams: (raw: unknown, index: number) => P[]
+): Array<{ id: string; models: PayloadRule['models']; params: P[] }> {
   if (!Array.isArray(rules)) return [];
-
   return rules.map((rule, index) => {
     const record = asRecord(rule) ?? {};
-
-    const models = parsePayloadModelEntries(record.models, `model-${index}`);
-
-    const paramsRecord = asRecord(record.params);
-    const params = paramsRecord
-      ? Object.entries(paramsRecord).map(([path, value], pIndex) => {
-          const parsedValue = parsePayloadParamValue(value);
-          return {
-            id: `param-${index}-${pIndex}`,
-            path,
-            valueType: parsedValue.valueType,
-            value: parsedValue.value,
-          };
-        })
-      : [];
-
-    return { id: `payload-rule-${index}`, models, params };
+    return {
+      id: `payload-${kind}rule-${index}`,
+      models: parsePayloadModelEntries(record.models, `${kind}model-${index}`),
+      params: parseParams(record.params, index),
+    };
   });
 }
 
-function parsePayloadFilterRules(rules: unknown): PayloadFilterRule[] {
-  if (!Array.isArray(rules)) return [];
+const parsePayloadRules = (rules: unknown): PayloadRule[] =>
+  parseRules(rules, '', (raw, index) =>
+    Object.entries(asRecord(raw) ?? {}).map(([path, value], paramIndex) => ({
+      id: `param-${index}-${paramIndex}`,
+      path,
+      ...parsePayloadParamValue(value),
+    }))
+  );
 
-  return rules.map((rule, index) => {
-    const record = asRecord(rule) ?? {};
+const parseRawPayloadRules = (rules: unknown): PayloadRule[] =>
+  parseRules(rules, 'raw-', (raw, index) =>
+    Object.entries(asRecord(raw) ?? {}).map(([path, value], paramIndex) => ({
+      id: `raw-param-${index}-${paramIndex}`,
+      path,
+      valueType: 'json' as const,
+      value: parseRawPayloadParamValue(value),
+    }))
+  );
 
-    const models = parsePayloadModelEntries(record.models, `filter-model-${index}`);
-
-    const paramsRaw = record.params;
-    const params = Array.isArray(paramsRaw) ? paramsRaw.map(String) : [];
-
-    return { id: `payload-filter-rule-${index}`, models, params };
-  });
-}
-
-function parseRawPayloadRules(rules: unknown): PayloadRule[] {
-  if (!Array.isArray(rules)) return [];
-
-  return rules.map((rule, index) => {
-    const record = asRecord(rule) ?? {};
-
-    const models = parsePayloadModelEntries(record.models, `raw-model-${index}`);
-
-    const paramsRecord = asRecord(record.params);
-    const params = paramsRecord
-      ? Object.entries(paramsRecord).map(([path, value], pIndex) => ({
-          id: `raw-param-${index}-${pIndex}`,
-          path,
-          valueType: 'json' as const,
-          value: parseRawPayloadParamValue(value),
-        }))
-      : [];
-
-    return { id: `payload-raw-rule-${index}`, models, params };
-  });
-}
+const parsePayloadFilterRules = (rules: unknown): PayloadFilterRule[] =>
+  parseRules(rules, 'filter-', (raw) => (Array.isArray(raw) ? raw.map(String) : []));
 
 function serializePayloadParamEntryValue(param: PayloadParamEntry): unknown {
   if (param.valueType === 'number') {
@@ -661,37 +458,27 @@ function serializePayloadParamEntryValue(param: PayloadParamEntry): unknown {
   return param.value;
 }
 
-function serializeStringListForYaml(items?: string[]): string[] {
-  return (items ?? []).map((item) => item.trim()).filter(Boolean);
-}
-
-function serializePluginStoreAuthForYaml(
-  rules: PluginStoreAuthRule[]
-): Array<Record<string, unknown>> {
-  return rules
-    .map((rule) => {
-      const match = rule.match.trim();
-      if (!match) return null;
-      const item: Record<string, unknown> = {
-        match,
-        type: rule.type,
-      };
-      const applyTo = serializeStringListForYaml(rule.applyTo);
-      if (applyTo.length > 0) item['apply-to'] = applyTo;
-      if (rule.tokenEnv.trim()) item['token-env'] = rule.tokenEnv.trim();
-      if (rule.usernameEnv.trim()) item['username-env'] = rule.usernameEnv.trim();
-      if (rule.passwordEnv.trim()) item['password-env'] = rule.passwordEnv.trim();
-      if (rule.headerName.trim()) item['header-name'] = rule.headerName.trim();
-      if (rule.headerValueEnv.trim()) item['header-value-env'] = rule.headerValueEnv.trim();
-      if (rule.allowInsecure) item['allow-insecure'] = true;
-      return item;
-    })
-    .filter((rule): rule is Record<string, unknown> => Boolean(rule));
+function serializePluginStoreAuthForYaml(rules: PluginStoreAuthRule[]) {
+  return rules.flatMap((rule) => {
+    const match = rule.match.trim();
+    if (!match) return [];
+    const item: Record<string, unknown> = { match, type: rule.type };
+    const applyTo = parseStringList(rule.applyTo);
+    if (applyTo.length > 0) item['apply-to'] = applyTo;
+    for (const [key, yamlKey] of PLUGIN_STORE_AUTH_TEXT) {
+      if (rule[key].trim()) item[yamlKey] = rule[key].trim();
+    }
+    if (rule.allowInsecure) item['allow-insecure'] = true;
+    return [item];
+  });
 }
 
 function mapPair(map: YAMLMap, key: string): Pair | undefined {
   return map.items.find((pair) => String(isScalar(pair.key) ? pair.key.value : pair.key) === key);
 }
+
+const asNode = (value: unknown): Node | undefined =>
+  value && typeof value === 'object' ? (value as Node) : undefined;
 
 function preserveNodeComments(previous: Node | null | undefined, next: Node): Node {
   if (!previous) return next;
@@ -706,8 +493,7 @@ function updatePairValue(doc: YamlDocument, pair: Pair, value: unknown): void {
     pair.value.value = value;
     return;
   }
-  const previous = pair.value && typeof pair.value === 'object' ? (pair.value as Node) : undefined;
-  pair.value = preserveNodeComments(previous, doc.createNode(value));
+  pair.value = preserveNodeComments(asNode(pair.value), doc.createNode(value));
 }
 
 function setMapValue(doc: YamlDocument, map: YAMLMap, key: string, value: unknown): void {
@@ -724,36 +510,22 @@ function deleteMapValue(map: YAMLMap, key: string): void {
   if (pair) map.items.splice(map.items.indexOf(pair), 1);
 }
 
-function ensureMapValue(doc: YamlDocument, map: YAMLMap, key: string): YAMLMap {
+function ensureCollection(doc: YamlDocument, map: YAMLMap, key: string, empty: object): Node {
+  const next = doc.createNode(empty);
   const pair = mapPair(map, key);
-  if (pair && isMap(pair.value)) return pair.value;
-  const next = doc.createNode({});
-  if (!isMap(next)) throw new Error('Expected YAML map');
-  if (pair) {
-    pair.value = preserveNodeComments(
-      pair.value && typeof pair.value === 'object' ? (pair.value as Node) : undefined,
-      next
-    );
-  } else {
-    map.items.push(doc.createPair(key, next));
-  }
+  if (!pair) map.items.push(doc.createPair(key, next));
+  else pair.value = preserveNodeComments(asNode(pair.value), next);
   return next;
 }
 
+function ensureMapValue(doc: YamlDocument, map: YAMLMap, key: string): YAMLMap {
+  const existing = mapPair(map, key)?.value;
+  return isMap(existing) ? existing : (ensureCollection(doc, map, key, {}) as YAMLMap);
+}
+
 function ensureSeqValue(doc: YamlDocument, map: YAMLMap, key: string): YAMLSeq {
-  const pair = mapPair(map, key);
-  if (pair && isSeq(pair.value)) return pair.value;
-  const next = doc.createNode([]);
-  if (!isSeq(next)) throw new Error('Expected YAML sequence');
-  if (pair) {
-    pair.value = preserveNodeComments(
-      pair.value && typeof pair.value === 'object' ? (pair.value as Node) : undefined,
-      next
-    );
-  } else {
-    map.items.push(doc.createPair(key, next));
-  }
-  return next;
+  const existing = mapPair(map, key)?.value;
+  return isSeq(existing) ? existing : (ensureCollection(doc, map, key, []) as YAMLSeq);
 }
 
 function replaceSequenceItems(seq: YAMLSeq, items: Node[]): void {
@@ -778,7 +550,7 @@ function syncStringSequence(
   baseline: string[] | undefined,
   desired: string[] | undefined
 ): void {
-  const values = serializeStringListForYaml(desired);
+  const values = parseStringList(desired);
   if (values.length === 0) {
     deleteMapValue(map, key);
     return;
@@ -804,17 +576,15 @@ function replaceMapItems(map: YAMLMap, items: Pair[]): void {
   const originalItems = [...map.items];
   const comments = new Map<Pair, string | null | undefined>();
   originalItems.forEach((pair, index) => {
-    const key = pair.key && typeof pair.key === 'object' ? (pair.key as Node) : undefined;
-    comments.set(pair, index === 0 ? map.commentBefore : key?.commentBefore);
+    comments.set(pair, index === 0 ? map.commentBefore : asNode(pair.key)?.commentBefore);
   });
 
   items.forEach((pair) => {
-    const key = pair.key && typeof pair.key === 'object' ? (pair.key as Node) : undefined;
+    const key = asNode(pair.key);
     if (key) key.commentBefore = comments.get(pair);
   });
   map.items = items;
-  const firstKey = items[0]?.key;
-  const firstKeyNode = firstKey && typeof firstKey === 'object' ? (firstKey as Node) : undefined;
+  const firstKeyNode = asNode(items[0]?.key);
   map.commentBefore = firstKeyNode?.commentBefore;
   if (firstKeyNode) firstKeyNode.commentBefore = undefined;
 }
@@ -959,12 +729,12 @@ function syncPayloadModels(
   replaceSequenceItems(seq, items);
 }
 
-function syncPayloadRuleSequence(
+function syncPayloadRules<R extends PayloadRule | PayloadFilterRule>(
   doc: YamlDocument,
   section: string,
-  baseline: PayloadRule[],
-  desired: PayloadRule[],
-  rawValues: boolean
+  baseline: R[],
+  desired: R[],
+  syncParams: (ruleMap: YAMLMap, prior: R | undefined, rule: R) => void
 ): void {
   const payload = doc.getIn(['requests', 'payload'], true);
   if (!isMap(payload)) throw new Error('Expected payload map');
@@ -981,44 +751,35 @@ function syncPayloadRuleSequence(
     const ruleMap = isMap(existing) ? existing : (doc.createNode({}) as YAMLMap);
     const prior = baseline.find((candidate) => candidate.id === rule.id);
     syncPayloadModels(doc, ruleMap, prior?.models ?? [], rule.models);
-    const params = ensureMapValue(doc, ruleMap, 'params');
-    syncEntryMap(
-      doc,
-      params,
-      prior?.params ?? [],
-      rule.params,
-      (param) => param.path,
-      (param) => (rawValues ? param.value : serializePayloadParamEntryValue(param))
-    );
+    syncParams(ruleMap, prior, rule);
     return ruleMap;
   });
   replaceSequenceItems(seq, items);
 }
 
-function syncPayloadFilterSequence(
+function syncPayloadSection(
   doc: YamlDocument,
-  baseline: PayloadFilterRule[],
-  desired: PayloadFilterRule[]
+  { field, section }: (typeof PAYLOAD_FIELDS)[number],
+  baseline: VisualConfigValues,
+  desired: VisualConfigValues
 ): void {
-  const payload = doc.getIn(['requests', 'payload'], true);
-  if (!isMap(payload)) throw new Error('Expected payload map');
-  const rules = desired.filter((rule) => rule.models.some((model) => model.name.trim()));
-  if (rules.length === 0) {
-    deleteMapValue(payload, 'filter');
+  if (field === 'payloadFilterRules') {
+    syncPayloadRules(doc, section, baseline[field], desired[field], (ruleMap, prior, rule) =>
+      syncStringSequence(doc, ruleMap, 'params', prior?.params, rule.params)
+    );
     return;
   }
-
-  const seq = ensureSeqValue(doc, payload, 'filter');
-  const nodesById = new Map(baseline.map((rule, index) => [rule.id, seq.items[index]]));
-  const items = rules.map((rule) => {
-    const existing = nodesById.get(rule.id);
-    const ruleMap = isMap(existing) ? existing : (doc.createNode({}) as YAMLMap);
-    const prior = baseline.find((candidate) => candidate.id === rule.id);
-    syncPayloadModels(doc, ruleMap, prior?.models ?? [], rule.models);
-    syncStringSequence(doc, ruleMap, 'params', prior?.params, rule.params);
-    return ruleMap;
-  });
-  replaceSequenceItems(seq, items);
+  const raw = section.endsWith('-raw');
+  syncPayloadRules(doc, section, baseline[field], desired[field], (ruleMap, prior, rule) =>
+    syncEntryMap(
+      doc,
+      ensureMapValue(doc, ruleMap, 'params'),
+      prior?.params ?? [],
+      rule.params,
+      (param) => param.path,
+      (param) => (raw ? param.value : serializePayloadParamEntryValue(param))
+    )
+  );
 }
 
 /** IDs are editor identity, not YAML data. Reserve exact matches before matching edited
@@ -1093,15 +854,10 @@ function alignRebasedValues(
   return {
     ...draft,
     [ICE_KEY]: alignRebasedEntries(baseline[ICE_KEY], draft[ICE_KEY], (row) => row.urlsText),
-    payloadDefaultRules: alignRules(baseline.payloadDefaultRules, draft.payloadDefaultRules),
-    payloadDefaultRawRules: alignRules(
-      baseline.payloadDefaultRawRules,
-      draft.payloadDefaultRawRules
-    ),
-    payloadOverrideRules: alignRules(baseline.payloadOverrideRules, draft.payloadOverrideRules),
-    payloadOverrideRawRules: alignRules(
-      baseline.payloadOverrideRawRules,
-      draft.payloadOverrideRawRules
+    ...Object.fromEntries(
+      PAYLOAD_FIELDS.flatMap(({ field }) =>
+        field === 'payloadFilterRules' ? [] : [[field, alignRules(baseline[field], draft[field])]]
+      )
     ),
     payloadFilterRules: alignRebasedEntries(
       baseline.payloadFilterRules,
@@ -1118,6 +874,233 @@ function alignRebasedValues(
       (rule) => rule.match
     ),
   };
+}
+
+type FieldKey = keyof VisualConfigValues | `streaming.${keyof StreamingConfig}`;
+type FieldValue<K> = K extends keyof VisualConfigValues ? VisualConfigValues[K] : string;
+
+interface Codec<T> {
+  read: (raw: unknown) => T;
+  write: (doc: YamlDocument, path: YamlPath, value: T, baseline: T) => void;
+}
+
+const bool = (fallback = false): Codec<boolean> => ({
+  read: (raw) => Boolean(raw ?? fallback),
+  write: setInDoc,
+});
+const text: Codec<string> = {
+  read: (raw) => (typeof raw === 'string' ? raw : ''),
+  write: setStringInDoc,
+};
+const int: Codec<string> = { read: (raw) => String(raw ?? ''), write: setIntFromStringInDoc };
+const list: Codec<string[]> = { read: parseStringList, write: setStringListInDoc };
+
+type Fields = { [K in FieldKey]?: [path: string, codec: Codec<FieldValue<K>>] };
+
+/**
+ * Where each field lives in the YAML and how it is read and written. New keys are written in this
+ * order. `map` is created before its fields are written and removed again if it ends up empty.
+ */
+const SECTIONS: Array<{ map?: string; fields: Fields }> = [
+  { fields: { host: ['server.host', text], port: ['server.port', int] } },
+  {
+    map: 'server.tls',
+    fields: {
+      tlsEnable: ['server.tls.enable', bool()],
+      tlsCert: ['server.tls.cert', text],
+      tlsKey: ['server.tls.key', text],
+    },
+  },
+  {
+    map: 'management',
+    fields: {
+      rmAllowRemote: ['management.allow-remote', bool()],
+      rmSecretKey: ['management.secret-key', text],
+      rmDisableControlPanel: ['management.disable-control-panel', bool()],
+      rmDisableAutoUpdatePanel: ['management.disable-auto-update-panel', bool()],
+      rmPanelRepo: ['management.panel-github-repository', text],
+    },
+  },
+  {
+    fields: {
+      authDir: ['oauth.auth-dir', text],
+      apiKeysText: [
+        'access.api-keys',
+        {
+          read: (raw) =>
+            parseStringList(
+              Array.isArray(raw) ? raw.filter((key) => typeof key === 'string') : []
+            ).join('\n'),
+          write: (doc, path, value) =>
+            setListOrDeleteInDoc(doc, path, parseStringList(value.split('\n'))),
+        },
+      ],
+    },
+  },
+  {
+    map: 'plugins',
+    fields: {
+      pluginsEnabled: ['plugins.enabled', bool()],
+      pluginStoreSources: ['plugins.store-sources', list],
+      pluginStoreAuth: [
+        'plugins.store-auth',
+        {
+          read: parsePluginStoreAuthRules,
+          write: (doc, path, value) =>
+            setListOrDeleteInDoc(doc, path, serializePluginStoreAuthForYaml(value)),
+        },
+      ],
+    },
+  },
+  {
+    fields: {
+      debug: ['observability.logs.debug', bool()],
+      commercialMode: ['server.commercial-mode', bool()],
+      loggingToFile: ['observability.logs.logging-to-file', bool()],
+      logsMaxTotalSizeMb: ['observability.logs.logs-max-total-size-mb', int],
+      errorLogsMaxFiles: ['observability.logs.error-logs-max-files', int],
+      usageStatisticsEnabled: ['observability.usage.usage-statistics-enabled', bool()],
+      redisUsageQueueRetentionSeconds: [
+        'observability.usage.redis-usage-queue-retention-seconds',
+        int,
+      ],
+      proxyUrl: ['requests.proxy-url', text],
+      forceModelPrefix: ['routing.force-model-prefix', bool()],
+      passthroughHeaders: ['requests.passthrough-headers', bool()],
+      requestRetry: ['routing.retry.request-retry', int],
+      maxRetryCredentials: ['routing.retry.max-retry-credentials', int],
+      maxRetryInterval: ['routing.retry.max-retry-interval', int],
+      disableCooling: ['routing.cooldown.disable-cooling', bool()],
+      disableImageGeneration: [
+        'multimedia.disable-image-generation',
+        {
+          read: parseDisableImageGenerationMode,
+          write: (doc, path, value) => {
+            if (value === 'false' && !doc.hasIn(path)) return;
+            doc.setIn(path, value === 'true' || (value === 'false' ? false : value));
+          },
+        },
+      ],
+      gptImage2BaseModel: ['multimedia.gpt-image-2-base-model', text],
+      authAutoRefreshWorkers: ['oauth.auth-auto-refresh-workers', int],
+      wsAuth: ['oauth.providers.aistudio.ws-auth', bool(true)],
+    },
+  },
+  {
+    map: 'oauth.providers.antigravity',
+    fields: { antigravitySensitiveWords: ['oauth.providers.antigravity.sensitive-words', list] },
+  },
+  {
+    map: 'oauth.providers.devin',
+    fields: {
+      devinSensitiveWords: [
+        'oauth.providers.devin.sensitive-words',
+        {
+          read: parseStringList,
+          write: (doc, path, value, baseline) => {
+            const devin = doc.getIn(path.slice(0, -1), true);
+            if (isMap(devin)) syncStringSequence(doc, devin, 'sensitive-words', baseline, value);
+          },
+        },
+      ],
+    },
+  },
+  {
+    fields: {
+      antigravitySignatureCacheEnabled: [
+        'oauth.providers.antigravity.signature-cache-enabled',
+        {
+          read: bool(true).read,
+          write: (doc, path, value) => {
+            if (doc.hasIn(path) || !value) doc.setIn(path, value);
+          },
+        },
+      ],
+      antigravitySignatureBypassStrict: [
+        'oauth.providers.antigravity.signature-bypass-strict',
+        bool(),
+      ],
+    },
+  },
+  {
+    map: 'oauth.providers.claude.header-defaults',
+    fields: {
+      claudeHeaderUserAgent: ['oauth.providers.claude.header-defaults.user-agent', text],
+      claudeHeaderPackageVersion: ['oauth.providers.claude.header-defaults.package-version', text],
+      claudeHeaderRuntimeVersion: ['oauth.providers.claude.header-defaults.runtime-version', text],
+      claudeHeaderOs: ['oauth.providers.claude.header-defaults.os', text],
+      claudeHeaderArch: ['oauth.providers.claude.header-defaults.arch', text],
+      claudeHeaderTimeout: ['oauth.providers.claude.header-defaults.timeout', text],
+      claudeHeaderStabilizeDeviceProfile: [
+        'oauth.providers.claude.header-defaults.stabilize-device-profile',
+        bool(),
+      ],
+    },
+  },
+  {
+    map: 'oauth.providers.codex.header-defaults',
+    fields: {
+      codexHeaderUserAgent: ['oauth.providers.codex.header-defaults.user-agent', text],
+      codexHeaderBetaFeatures: ['oauth.providers.codex.header-defaults.beta-features', text],
+    },
+  },
+  {
+    map: 'quota-exceeded',
+    fields: {
+      quotaSwitchProject: ['quota-exceeded.switch-project', bool()],
+      quotaSwitchPreviewModel: ['quota-exceeded.switch-preview-model', bool()],
+      quotaAntigravityCredits: ['oauth.providers.antigravity.antigravity-credits', bool()],
+    },
+  },
+  {
+    map: 'routing',
+    fields: {
+      routingStrategy: ['routing.strategy', { read: parseRoutingStrategy, write: setInDoc }],
+      routingSessionAffinity: ['routing.session-affinity', bool()],
+      routingSessionAffinityTTL: ['routing.session-affinity-ttl', text],
+    },
+  },
+  {
+    map: 'requests.streaming',
+    fields: {
+      'streaming.keepaliveSeconds': ['requests.streaming.keepalive-seconds', int],
+      'streaming.bootstrapRetries': ['requests.streaming.bootstrap-retries', int],
+    },
+  },
+  {
+    fields: {
+      'streaming.nonstreamKeepaliveInterval': ['requests.nonstream-keepalive-interval', int],
+    },
+  },
+];
+
+const fieldEntries = (fields: Fields) =>
+  Object.entries(fields).map(([key, [path, codec]]) => ({
+    key: key as FieldKey,
+    path: path.split('.'),
+    codec: codec as Codec<unknown>,
+  }));
+
+function fieldValue(values: VisualConfigValues, key: FieldKey): unknown {
+  const [outer, leaf] = key.split('.') as [keyof VisualConfigValues, (keyof StreamingConfig)?];
+  return leaf ? values.streaming[leaf] : values[outer];
+}
+
+function writeSections(
+  doc: YamlDocument,
+  values: VisualConfigValues,
+  baseline: VisualConfigValues,
+  dirtyFields: ReadonlySet<string>
+): void {
+  for (const { map, fields } of SECTIONS) {
+    const dirty = fieldEntries(fields).filter(({ key }) => dirtyFields.has(key));
+    if (dirty.length === 0) continue;
+    if (map) ensureMapInDoc(doc, map.split('.'));
+    for (const { key, path, codec } of dirty) {
+      codec.write(doc, path, fieldValue(values, key), fieldValue(baseline, key));
+    }
+    if (map) deleteIfMapEmpty(doc, map.split('.'));
+  }
 }
 
 type VisualConfigState = {
@@ -1152,11 +1135,11 @@ type VisualConfigAction =
     };
 
 function createInitialVisualConfigState(): VisualConfigState {
-  const initialValues = deepClone(DEFAULT_VISUAL_VALUES);
+  const initialValues = structuredClone(DEFAULT_VISUAL_VALUES);
   return {
     baselineYaml: '{}',
     visualValues: initialValues,
-    baselineValues: deepClone(initialValues),
+    baselineValues: structuredClone(initialValues),
     dirtyFields: new Set(),
     visualParseError: null,
     rebasedPayload: null,
@@ -1174,6 +1157,7 @@ function mergeVisualConfigValues(
   return nextValues;
 }
 
+/** Drops from or adds to the dirty set each patched field; streaming is tracked by its leaves. */
 function getNextDirtyFields(
   currentDirtyFields: Set<string>,
   patch: Partial<VisualConfigValues>,
@@ -1181,169 +1165,19 @@ function getNextDirtyFields(
   baselineValues: VisualConfigValues
 ): Set<string> {
   const nextDirtyFields = new Set(currentDirtyFields);
-  const updateDirty = (key: string, isEqual: boolean) => {
-    if (isEqual) {
+  const { streaming, ...rest } = patch;
+  const keys = [
+    ...Object.keys(rest),
+    ...Object.keys(streaming ?? {}).map((key) => `streaming.${key}`),
+  ] as FieldKey[];
+  for (const key of keys) {
+    const ignoreIds = key === ICE_KEY || key === 'pluginStoreAuth';
+    if (isEqual(fieldValue(nextValues, key), fieldValue(baselineValues, key), ignoreIds)) {
       nextDirtyFields.delete(key);
     } else {
       nextDirtyFields.add(key);
     }
-  };
-  const updateScalarDirty = (key: keyof VisualConfigValues) => {
-    if (Object.prototype.hasOwnProperty.call(patch, key)) {
-      updateDirty(key, nextValues[key] === baselineValues[key]);
-    }
-  };
-
-  SERVER_FIELDS.forEach(({ key }) => {
-    if (Object.prototype.hasOwnProperty.call(patch, key)) {
-      updateDirty(key, JSON.stringify(nextValues[key]) === JSON.stringify(baselineValues[key]));
-    }
-  });
-  ADDITION_FIELDS.forEach(({ key }) => updateScalarDirty(key));
-  if (Object.prototype.hasOwnProperty.call(patch, ICE_KEY)) {
-    updateDirty(
-      ICE_KEY,
-      withoutEditorIds(nextValues[ICE_KEY]) === withoutEditorIds(baselineValues[ICE_KEY])
-    );
   }
-
-  (
-    [
-      'rmDisableAutoUpdatePanel',
-      'errorLogsMaxFiles',
-      'usageStatisticsEnabled',
-      'redisUsageQueueRetentionSeconds',
-      'pluginsEnabled',
-      'passthroughHeaders',
-      'disableCooling',
-      'disableImageGeneration',
-      'gptImage2BaseModel',
-      'authAutoRefreshWorkers',
-      'antigravitySignatureCacheEnabled',
-      'antigravitySignatureBypassStrict',
-      'claudeHeaderUserAgent',
-      'claudeHeaderPackageVersion',
-      'claudeHeaderRuntimeVersion',
-      'claudeHeaderOs',
-      'claudeHeaderArch',
-      'claudeHeaderTimeout',
-      'claudeHeaderStabilizeDeviceProfile',
-      'codexHeaderUserAgent',
-      'codexHeaderBetaFeatures',
-      'host',
-      'port',
-      'tlsEnable',
-      'tlsCert',
-      'tlsKey',
-      'rmAllowRemote',
-      'rmSecretKey',
-      'rmDisableControlPanel',
-      'rmPanelRepo',
-      'authDir',
-      'apiKeysText',
-      'debug',
-      'commercialMode',
-      'loggingToFile',
-      'logsMaxTotalSizeMb',
-      'proxyUrl',
-      'forceModelPrefix',
-      'requestRetry',
-      'maxRetryCredentials',
-      'maxRetryInterval',
-      'wsAuth',
-      'quotaSwitchProject',
-      'quotaSwitchPreviewModel',
-      'quotaAntigravityCredits',
-      'routingStrategy',
-      'routingSessionAffinity',
-      'routingSessionAffinityTTL',
-    ] as Array<keyof VisualConfigValues>
-  ).forEach(updateScalarDirty);
-
-  if (Object.prototype.hasOwnProperty.call(patch, 'pluginStoreSources')) {
-    updateDirty(
-      'pluginStoreSources',
-      areStringArraysEqual(nextValues.pluginStoreSources, baselineValues.pluginStoreSources)
-    );
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, 'antigravitySensitiveWords')) {
-    updateDirty(
-      'antigravitySensitiveWords',
-      areStringArraysEqual(
-        nextValues.antigravitySensitiveWords,
-        baselineValues.antigravitySensitiveWords
-      )
-    );
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, 'devinSensitiveWords')) {
-    updateDirty(
-      'devinSensitiveWords',
-      areStringArraysEqual(nextValues.devinSensitiveWords, baselineValues.devinSensitiveWords)
-    );
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, 'pluginStoreAuth')) {
-    updateDirty(
-      'pluginStoreAuth',
-      arePluginStoreAuthRulesEqual(nextValues.pluginStoreAuth, baselineValues.pluginStoreAuth)
-    );
-  }
-
-  if (Object.prototype.hasOwnProperty.call(patch, 'payloadDefaultRules')) {
-    updateDirty(
-      'payloadDefaultRules',
-      arePayloadRulesEqual(nextValues.payloadDefaultRules, baselineValues.payloadDefaultRules)
-    );
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, 'payloadDefaultRawRules')) {
-    updateDirty(
-      'payloadDefaultRawRules',
-      arePayloadRulesEqual(nextValues.payloadDefaultRawRules, baselineValues.payloadDefaultRawRules)
-    );
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, 'payloadOverrideRules')) {
-    updateDirty(
-      'payloadOverrideRules',
-      arePayloadRulesEqual(nextValues.payloadOverrideRules, baselineValues.payloadOverrideRules)
-    );
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, 'payloadOverrideRawRules')) {
-    updateDirty(
-      'payloadOverrideRawRules',
-      arePayloadRulesEqual(
-        nextValues.payloadOverrideRawRules,
-        baselineValues.payloadOverrideRawRules
-      )
-    );
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, 'payloadFilterRules')) {
-    updateDirty(
-      'payloadFilterRules',
-      arePayloadFilterRulesEqual(nextValues.payloadFilterRules, baselineValues.payloadFilterRules)
-    );
-  }
-  if (patch.streaming) {
-    const streamingPatch = patch.streaming;
-    if (Object.prototype.hasOwnProperty.call(streamingPatch, 'keepaliveSeconds')) {
-      updateDirty(
-        'streaming.keepaliveSeconds',
-        nextValues.streaming.keepaliveSeconds === baselineValues.streaming.keepaliveSeconds
-      );
-    }
-    if (Object.prototype.hasOwnProperty.call(streamingPatch, 'bootstrapRetries')) {
-      updateDirty(
-        'streaming.bootstrapRetries',
-        nextValues.streaming.bootstrapRetries === baselineValues.streaming.bootstrapRetries
-      );
-    }
-    if (Object.prototype.hasOwnProperty.call(streamingPatch, 'nonstreamKeepaliveInterval')) {
-      updateDirty(
-        'streaming.nonstreamKeepaliveInterval',
-        nextValues.streaming.nonstreamKeepaliveInterval ===
-          baselineValues.streaming.nonstreamKeepaliveInterval
-      );
-    }
-  }
-
   return nextDirtyFields;
 }
 
@@ -1356,7 +1190,7 @@ function visualConfigReducer(
       return {
         baselineYaml: action.yaml,
         visualValues: action.values,
-        baselineValues: deepClone(action.values),
+        baselineValues: structuredClone(action.values),
         rebasedPayload: null,
         dirtyFields: new Set(),
         visualParseError: null,
@@ -1370,7 +1204,7 @@ function visualConfigReducer(
         rebasedPayload: {
           yaml: action.draftYaml,
           serverYaml: action.serverYaml,
-          values: deepClone(values),
+          values: structuredClone(values),
         },
         dirtyFields: getNextDirtyFields(new Set(), values, values, action.baseline),
         visualParseError: null,
@@ -1407,150 +1241,29 @@ function parseVisualValuesFromYaml(yamlContent: string): VisualConfigValues {
     throw new Error(document.errors[0]?.message ?? 'Invalid YAML');
   }
 
-  const parsedRaw: unknown = parseYaml(yamlContent) || {};
-  const parsed = asRecord(parsedRaw) ?? {};
-  const v8Server = asRecord(parsed?.['server']);
-  const v8Routing = asRecord(parsed?.['routing']);
-  const v8RoutingRetry = asRecord(v8Routing?.['retry']);
-  const v8RoutingCooldown = asRecord(v8Routing?.['cooldown']);
-  const v8Requests = asRecord(parsed?.['requests']);
-  const v8Oauth = asRecord(parsed?.['oauth']);
-  const v8OauthProviders = asRecord(v8Oauth?.['providers']);
-  const v8OauthProvidersAistudio = asRecord(v8OauthProviders?.['aistudio']);
-  const v8OauthProvidersCodex = asRecord(v8OauthProviders?.['codex']);
-  const v8OauthProvidersClaude = asRecord(v8OauthProviders?.['claude']);
-  const v8OauthProvidersAntigravity = asRecord(v8OauthProviders?.['antigravity']);
-  const v8Multimedia = asRecord(parsed?.['multimedia']);
-  const v8Observability = asRecord(parsed?.['observability']);
-  const v8ObservabilityLogs = asRecord(v8Observability?.['logs']);
-  const v8ObservabilityUsage = asRecord(v8Observability?.['usage']);
-  const tls = asRecord(v8Server?.['tls']);
-  const remoteManagement = asRecord(parsed['management']);
-  const quotaExceeded = asRecord(parsed['quota-exceeded']);
-  const routing = asRecord(parsed.routing);
-  const payload = asRecord(v8Requests?.['payload']);
-  const streaming = asRecord(v8Requests?.['streaming']);
-  const plugins = asRecord(parsed.plugins);
-  const antigravity = asRecord(v8OauthProviders?.['antigravity']);
-  const devin = asRecord(v8OauthProviders?.['devin']);
-  const claudeHeaderDefaults = asRecord(v8OauthProvidersClaude?.['header-defaults']);
-  const codexHeaderDefaults = asRecord(v8OauthProvidersCodex?.['header-defaults']);
-
-  const newValues: VisualConfigValues = {
+  const parsed: unknown = parseYaml(yamlContent);
+  const rawAt = (path: string[]) =>
+    path.reduce<unknown>((node, key) => asRecord(node)?.[key], parsed);
+  const payload = asRecord(rawAt(['requests', 'payload']));
+  const values = {
     ...readVisualAdditions(document),
     ...readVisualServer(document),
-    host: typeof v8Server?.['host'] === 'string' ? v8Server?.['host'] : '',
-    port: String(v8Server?.['port'] ?? ''),
-
-    tlsEnable: Boolean(tls?.enable),
-    tlsCert: typeof tls?.cert === 'string' ? tls.cert : '',
-    tlsKey: typeof tls?.key === 'string' ? tls.key : '',
-
-    rmAllowRemote: Boolean(remoteManagement?.['allow-remote']),
-    rmSecretKey:
-      typeof remoteManagement?.['secret-key'] === 'string' ? remoteManagement['secret-key'] : '',
-    rmDisableControlPanel: Boolean(remoteManagement?.['disable-control-panel']),
-    rmDisableAutoUpdatePanel: Boolean(remoteManagement?.['disable-auto-update-panel']),
-    rmPanelRepo:
-      typeof remoteManagement?.['panel-github-repository'] === 'string'
-        ? remoteManagement['panel-github-repository']
-        : '',
-
-    authDir: typeof v8Oauth?.['auth-dir'] === 'string' ? v8Oauth?.['auth-dir'] : '',
-    apiKeysText: parseApiKeysText(asRecord(parsed.access)?.['api-keys']),
-    pluginsEnabled: Boolean(plugins?.enabled),
-    pluginStoreSources: parseStringList(plugins?.['store-sources']),
-    pluginStoreAuth: parsePluginStoreAuthRules(plugins?.['store-auth']),
-
-    debug: Boolean(v8ObservabilityLogs?.['debug']),
-    commercialMode: Boolean(v8Server?.['commercial-mode']),
-    loggingToFile: Boolean(v8ObservabilityLogs?.['logging-to-file']),
-    logsMaxTotalSizeMb: String(v8ObservabilityLogs?.['logs-max-total-size-mb'] ?? ''),
-    errorLogsMaxFiles: String(v8ObservabilityLogs?.['error-logs-max-files'] ?? ''),
-    usageStatisticsEnabled: Boolean(v8ObservabilityUsage?.['usage-statistics-enabled']),
-    redisUsageQueueRetentionSeconds: String(
-      v8ObservabilityUsage?.['redis-usage-queue-retention-seconds'] ?? ''
-    ),
-
-    proxyUrl: typeof v8Requests?.['proxy-url'] === 'string' ? v8Requests?.['proxy-url'] : '',
-    forceModelPrefix: Boolean(v8Routing?.['force-model-prefix']),
-    passthroughHeaders: Boolean(v8Requests?.['passthrough-headers']),
-    requestRetry: String(v8RoutingRetry?.['request-retry'] ?? ''),
-    maxRetryCredentials: String(v8RoutingRetry?.['max-retry-credentials'] ?? ''),
-    maxRetryInterval: String(v8RoutingRetry?.['max-retry-interval'] ?? ''),
-    disableCooling: Boolean(v8RoutingCooldown?.['disable-cooling']),
-    disableImageGeneration: parseDisableImageGenerationMode(
-      v8Multimedia?.['disable-image-generation']
-    ),
-    gptImage2BaseModel:
-      typeof v8Multimedia?.['gpt-image-2-base-model'] === 'string'
-        ? v8Multimedia?.['gpt-image-2-base-model']
-        : '',
-    authAutoRefreshWorkers: String(v8Oauth?.['auth-auto-refresh-workers'] ?? ''),
-    wsAuth: Boolean(v8OauthProvidersAistudio?.['ws-auth'] ?? DEFAULT_VISUAL_VALUES.wsAuth),
-    antigravitySensitiveWords: parseStringList(antigravity?.['sensitive-words']),
-    devinSensitiveWords: parseStringList(devin?.['sensitive-words']),
-    antigravitySignatureCacheEnabled: Boolean(
-      v8OauthProvidersAntigravity?.['signature-cache-enabled'] ?? true
-    ),
-    antigravitySignatureBypassStrict: Boolean(
-      v8OauthProvidersAntigravity?.['signature-bypass-strict']
-    ),
-
-    claudeHeaderUserAgent:
-      typeof claudeHeaderDefaults?.['user-agent'] === 'string'
-        ? claudeHeaderDefaults['user-agent']
-        : '',
-    claudeHeaderPackageVersion:
-      typeof claudeHeaderDefaults?.['package-version'] === 'string'
-        ? claudeHeaderDefaults['package-version']
-        : '',
-    claudeHeaderRuntimeVersion:
-      typeof claudeHeaderDefaults?.['runtime-version'] === 'string'
-        ? claudeHeaderDefaults['runtime-version']
-        : '',
-    claudeHeaderOs: typeof claudeHeaderDefaults?.os === 'string' ? claudeHeaderDefaults.os : '',
-    claudeHeaderArch:
-      typeof claudeHeaderDefaults?.arch === 'string' ? claudeHeaderDefaults.arch : '',
-    claudeHeaderTimeout:
-      typeof claudeHeaderDefaults?.timeout === 'string' ? claudeHeaderDefaults.timeout : '',
-    claudeHeaderStabilizeDeviceProfile: Boolean(claudeHeaderDefaults?.['stabilize-device-profile']),
-    codexHeaderUserAgent:
-      typeof codexHeaderDefaults?.['user-agent'] === 'string'
-        ? codexHeaderDefaults['user-agent']
-        : '',
-    codexHeaderBetaFeatures:
-      typeof codexHeaderDefaults?.['beta-features'] === 'string'
-        ? codexHeaderDefaults['beta-features']
-        : '',
-
-    quotaSwitchProject: Boolean(
-      quotaExceeded?.['switch-project'] ?? DEFAULT_VISUAL_VALUES.quotaSwitchProject
-    ),
-    quotaSwitchPreviewModel: Boolean(
-      quotaExceeded?.['switch-preview-model'] ?? DEFAULT_VISUAL_VALUES.quotaSwitchPreviewModel
-    ),
-    quotaAntigravityCredits: Boolean(antigravity?.['antigravity-credits'] ?? false),
-
-    routingStrategy: parseRoutingStrategy(routing?.strategy),
-    routingSessionAffinity: Boolean(routing?.['session-affinity']),
-    routingSessionAffinityTTL:
-      typeof routing?.['session-affinity-ttl'] === 'string' ? routing['session-affinity-ttl'] : '',
-
     payloadDefaultRules: parsePayloadRules(payload?.default),
     payloadDefaultRawRules: parseRawPayloadRules(payload?.['default-raw']),
     payloadOverrideRules: parsePayloadRules(payload?.override),
     payloadOverrideRawRules: parseRawPayloadRules(payload?.['override-raw']),
     payloadFilterRules: parsePayloadFilterRules(payload?.filter),
-
-    streaming: {
-      keepaliveSeconds: String(streaming?.['keepalive-seconds'] ?? ''),
-      bootstrapRetries: String(streaming?.['bootstrap-retries'] ?? ''),
-      nonstreamKeepaliveInterval: String(v8Requests?.['nonstream-keepalive-interval'] ?? ''),
-    },
-  };
-
-  return newValues;
+    streaming: {},
+  } as VisualConfigValues;
+  for (const { key, path, codec } of SECTIONS.flatMap(({ fields }) => fieldEntries(fields))) {
+    const value = codec.read(rawAt(path));
+    if (key.startsWith('streaming.')) {
+      Object.assign(values.streaming, { [key.slice('streaming.'.length)]: value });
+    } else {
+      Object.assign(values, { [key]: value });
+    }
+  }
+  return values;
 }
 
 export function useVisualConfig() {
@@ -1574,16 +1287,11 @@ export function useVisualConfig() {
   );
   const visualHasPayloadValidationErrors = useMemo(
     () =>
-      hasPayloadParamValidationErrors(visualValues.payloadDefaultRules) ||
-      hasPayloadParamValidationErrors(visualValues.payloadDefaultRawRules) ||
-      hasPayloadParamValidationErrors(visualValues.payloadOverrideRules) ||
-      hasPayloadParamValidationErrors(visualValues.payloadOverrideRawRules),
-    [
-      visualValues.payloadDefaultRules,
-      visualValues.payloadDefaultRawRules,
-      visualValues.payloadOverrideRules,
-      visualValues.payloadOverrideRawRules,
-    ]
+      PAYLOAD_FIELDS.some(
+        ({ field }) =>
+          field !== 'payloadFilterRules' && hasPayloadParamValidationErrors(visualValues[field])
+      ),
+    [visualValues]
   );
 
   const loadVisualValuesFromYaml = useCallback((yamlContent: string) => {
@@ -1628,9 +1336,9 @@ export function useVisualConfig() {
         const payloadBaseline = rebasedPayload?.values ?? baselineValues;
         if (rebasedPayload && hasPayloadDirtyFields(dirtyFields)) {
           const draftDoc = parseDocument(rebasedPayload.yaml);
-          PAYLOAD_DIRTY_FIELDS.forEach((field, index) => {
+          PAYLOAD_FIELDS.forEach(({ field, section }) => {
             if (!dirtyFields.has(field)) return;
-            const path = ['requests', 'payload', PAYLOAD_SECTIONS[index]];
+            const path = ['requests', 'payload', section];
             const node = draftDoc.getIn(path, true);
             if (node) {
               ensureMapInDoc(doc, ['requests']);
@@ -1661,7 +1369,6 @@ export function useVisualConfig() {
             target === 'server'
           );
         }
-        const shouldWritePluginStoreAuth = dirtyFields.has('pluginStoreAuth');
 
         // The backend accepts null routing as defaults, but YAML setIn cannot traverse it.
         // Normalize only this legal null section, and only when routing is being edited.
@@ -1683,432 +1390,13 @@ export function useVisualConfig() {
           ensureMapInDoc(doc, ['routing']);
         }
 
-        if (dirtyFields.has('host')) setStringInDoc(doc, ['server', 'host'], values.host);
-        if (dirtyFields.has('port')) setIntFromStringInDoc(doc, ['server', 'port'], values.port);
-
-        const tlsDirty =
-          dirtyFields.has('tlsEnable') || dirtyFields.has('tlsCert') || dirtyFields.has('tlsKey');
-        if (tlsDirty) {
-          ensureMapInDoc(doc, ['server', 'tls']);
-          if (dirtyFields.has('tlsEnable')) {
-            setBooleanInDoc(doc, ['server', 'tls', 'enable'], values.tlsEnable);
-          }
-          if (dirtyFields.has('tlsCert'))
-            setStringInDoc(doc, ['server', 'tls', 'cert'], values.tlsCert);
-          if (dirtyFields.has('tlsKey'))
-            setStringInDoc(doc, ['server', 'tls', 'key'], values.tlsKey);
-          deleteIfMapEmpty(doc, ['server', 'tls']);
-        }
-
-        const remoteManagementDirty =
-          dirtyFields.has('rmAllowRemote') ||
-          dirtyFields.has('rmSecretKey') ||
-          dirtyFields.has('rmDisableControlPanel') ||
-          dirtyFields.has('rmDisableAutoUpdatePanel') ||
-          dirtyFields.has('rmPanelRepo');
-        if (remoteManagementDirty) {
-          ensureMapInDoc(doc, ['management']);
-          if (dirtyFields.has('rmAllowRemote')) {
-            setBooleanInDoc(doc, ['management', 'allow-remote'], values.rmAllowRemote);
-          }
-          if (dirtyFields.has('rmSecretKey')) {
-            setStringInDoc(doc, ['management', 'secret-key'], values.rmSecretKey);
-          }
-          if (dirtyFields.has('rmDisableControlPanel')) {
-            setBooleanInDoc(
-              doc,
-              ['management', 'disable-control-panel'],
-              values.rmDisableControlPanel
-            );
-          }
-          if (dirtyFields.has('rmDisableAutoUpdatePanel')) {
-            setBooleanInDoc(
-              doc,
-              ['management', 'disable-auto-update-panel'],
-              values.rmDisableAutoUpdatePanel
-            );
-          }
-          if (dirtyFields.has('rmPanelRepo')) {
-            setStringInDoc(doc, ['management', 'panel-github-repository'], values.rmPanelRepo);
-          }
-          deleteIfMapEmpty(doc, ['management']);
-        }
-
-        if (dirtyFields.has('authDir')) setStringInDoc(doc, ['oauth', 'auth-dir'], values.authDir);
-        if (dirtyFields.has('apiKeysText')) {
-          const apiKeys = values.apiKeysText
-            .split('\n')
-            .map((key) => key.trim())
-            .filter(Boolean);
-          if (apiKeys.length > 0) {
-            doc.setIn(['access', 'api-keys'], apiKeys);
-          } else if (docHas(doc, ['access', 'api-keys'])) {
-            doc.deleteIn(['access', 'api-keys']);
-          }
-        }
-
-        const pluginsDirty =
-          dirtyFields.has('pluginsEnabled') ||
-          dirtyFields.has('pluginStoreSources') ||
-          shouldWritePluginStoreAuth;
-        if (pluginsDirty) {
-          ensureMapInDoc(doc, ['plugins']);
-          if (dirtyFields.has('pluginsEnabled')) {
-            setBooleanInDoc(doc, ['plugins', 'enabled'], values.pluginsEnabled);
-          }
-          if (dirtyFields.has('pluginStoreSources')) {
-            setStringListInDoc(doc, ['plugins', 'store-sources'], values.pluginStoreSources);
-          }
-          if (shouldWritePluginStoreAuth) {
-            const storeAuth = serializePluginStoreAuthForYaml(values.pluginStoreAuth);
-            if (storeAuth.length > 0) {
-              doc.setIn(['plugins', 'store-auth'], storeAuth);
-            } else if (docHas(doc, ['plugins', 'store-auth'])) {
-              doc.deleteIn(['plugins', 'store-auth']);
-            }
-          }
-          deleteIfMapEmpty(doc, ['plugins']);
-        }
-
-        if (dirtyFields.has('debug'))
-          setBooleanInDoc(doc, ['observability', 'logs', 'debug'], values.debug);
-        if (dirtyFields.has('commercialMode')) {
-          setBooleanInDoc(doc, ['server', 'commercial-mode'], values.commercialMode);
-        }
-        if (dirtyFields.has('loggingToFile')) {
-          setBooleanInDoc(doc, ['observability', 'logs', 'logging-to-file'], values.loggingToFile);
-        }
-        if (dirtyFields.has('logsMaxTotalSizeMb')) {
-          setIntFromStringInDoc(
-            doc,
-            ['observability', 'logs', 'logs-max-total-size-mb'],
-            values.logsMaxTotalSizeMb
-          );
-        }
-        if (dirtyFields.has('errorLogsMaxFiles')) {
-          setIntFromStringInDoc(
-            doc,
-            ['observability', 'logs', 'error-logs-max-files'],
-            values.errorLogsMaxFiles
-          );
-        }
-        if (dirtyFields.has('usageStatisticsEnabled')) {
-          setBooleanInDoc(
-            doc,
-            ['observability', 'usage', 'usage-statistics-enabled'],
-            values.usageStatisticsEnabled
-          );
-        }
-        if (dirtyFields.has('redisUsageQueueRetentionSeconds')) {
-          setIntFromStringInDoc(
-            doc,
-            ['observability', 'usage', 'redis-usage-queue-retention-seconds'],
-            values.redisUsageQueueRetentionSeconds
-          );
-        }
-
-        if (dirtyFields.has('proxyUrl'))
-          setStringInDoc(doc, ['requests', 'proxy-url'], values.proxyUrl);
-        if (dirtyFields.has('forceModelPrefix')) {
-          setBooleanInDoc(doc, ['routing', 'force-model-prefix'], values.forceModelPrefix);
-        }
-        if (dirtyFields.has('passthroughHeaders')) {
-          setBooleanInDoc(doc, ['requests', 'passthrough-headers'], values.passthroughHeaders);
-        }
-        if (dirtyFields.has('requestRetry')) {
-          setIntFromStringInDoc(doc, ['routing', 'retry', 'request-retry'], values.requestRetry);
-        }
-        if (dirtyFields.has('maxRetryCredentials')) {
-          setIntFromStringInDoc(
-            doc,
-            ['routing', 'retry', 'max-retry-credentials'],
-            values.maxRetryCredentials
-          );
-        }
-        if (dirtyFields.has('maxRetryInterval')) {
-          setIntFromStringInDoc(
-            doc,
-            ['routing', 'retry', 'max-retry-interval'],
-            values.maxRetryInterval
-          );
-        }
-        if (dirtyFields.has('disableCooling')) {
-          setBooleanInDoc(doc, ['routing', 'cooldown', 'disable-cooling'], values.disableCooling);
-        }
-        if (dirtyFields.has('disableImageGeneration')) {
-          setDisableImageGenerationInDoc(
-            doc,
-            ['multimedia', 'disable-image-generation'],
-            values.disableImageGeneration
-          );
-        }
-        if (dirtyFields.has('gptImage2BaseModel')) {
-          setStringInDoc(doc, ['multimedia', 'gpt-image-2-base-model'], values.gptImage2BaseModel);
-        }
-        if (dirtyFields.has('authAutoRefreshWorkers')) {
-          setIntFromStringInDoc(
-            doc,
-            ['oauth', 'auth-auto-refresh-workers'],
-            values.authAutoRefreshWorkers
-          );
-        }
-        if (dirtyFields.has('wsAuth'))
-          setBooleanInDoc(doc, ['oauth', 'providers', 'aistudio', 'ws-auth'], values.wsAuth);
-        if (dirtyFields.has('antigravitySensitiveWords')) {
-          ensureMapInDoc(doc, ['oauth', 'providers', 'antigravity']);
-          setStringListInDoc(
-            doc,
-            ['oauth', 'providers', 'antigravity', 'sensitive-words'],
-            values.antigravitySensitiveWords
-          );
-          deleteIfMapEmpty(doc, ['oauth', 'providers', 'antigravity']);
-        }
-        if (dirtyFields.has('devinSensitiveWords')) {
-          ensureMapInDoc(doc, ['oauth', 'providers', 'devin']);
-          const devin = doc.getIn(['oauth', 'providers', 'devin'], true);
-          if (isMap(devin)) {
-            syncStringSequence(
-              doc,
-              devin,
-              'sensitive-words',
-              baselineValues.devinSensitiveWords,
-              values.devinSensitiveWords
-            );
-          }
-          deleteIfMapEmpty(doc, ['oauth', 'providers', 'devin']);
-        }
-        if (dirtyFields.has('antigravitySignatureCacheEnabled')) {
-          if (
-            docHas(doc, ['oauth', 'providers', 'antigravity', 'signature-cache-enabled']) ||
-            !values.antigravitySignatureCacheEnabled
-          ) {
-            doc.setIn(
-              ['oauth', 'providers', 'antigravity', 'signature-cache-enabled'],
-              values.antigravitySignatureCacheEnabled
-            );
-          }
-        }
-        if (dirtyFields.has('antigravitySignatureBypassStrict')) {
-          setBooleanInDoc(
-            doc,
-            ['oauth', 'providers', 'antigravity', 'signature-bypass-strict'],
-            values.antigravitySignatureBypassStrict
-          );
-        }
-
-        const claudeHeadersDirty =
-          dirtyFields.has('claudeHeaderUserAgent') ||
-          dirtyFields.has('claudeHeaderPackageVersion') ||
-          dirtyFields.has('claudeHeaderRuntimeVersion') ||
-          dirtyFields.has('claudeHeaderOs') ||
-          dirtyFields.has('claudeHeaderArch') ||
-          dirtyFields.has('claudeHeaderTimeout') ||
-          dirtyFields.has('claudeHeaderStabilizeDeviceProfile');
-        if (claudeHeadersDirty) {
-          ensureMapInDoc(doc, ['oauth', 'providers', 'claude', 'header-defaults']);
-          if (dirtyFields.has('claudeHeaderUserAgent')) {
-            setStringInDoc(
-              doc,
-              ['oauth', 'providers', 'claude', 'header-defaults', 'user-agent'],
-              values.claudeHeaderUserAgent
-            );
-          }
-          if (dirtyFields.has('claudeHeaderPackageVersion')) {
-            setStringInDoc(
-              doc,
-              ['oauth', 'providers', 'claude', 'header-defaults', 'package-version'],
-              values.claudeHeaderPackageVersion
-            );
-          }
-          if (dirtyFields.has('claudeHeaderRuntimeVersion')) {
-            setStringInDoc(
-              doc,
-              ['oauth', 'providers', 'claude', 'header-defaults', 'runtime-version'],
-              values.claudeHeaderRuntimeVersion
-            );
-          }
-          if (dirtyFields.has('claudeHeaderOs')) {
-            setStringInDoc(
-              doc,
-              ['oauth', 'providers', 'claude', 'header-defaults', 'os'],
-              values.claudeHeaderOs
-            );
-          }
-          if (dirtyFields.has('claudeHeaderArch')) {
-            setStringInDoc(
-              doc,
-              ['oauth', 'providers', 'claude', 'header-defaults', 'arch'],
-              values.claudeHeaderArch
-            );
-          }
-          if (dirtyFields.has('claudeHeaderTimeout')) {
-            setStringInDoc(
-              doc,
-              ['oauth', 'providers', 'claude', 'header-defaults', 'timeout'],
-              values.claudeHeaderTimeout
-            );
-          }
-          if (dirtyFields.has('claudeHeaderStabilizeDeviceProfile')) {
-            setBooleanInDoc(
-              doc,
-              ['oauth', 'providers', 'claude', 'header-defaults', 'stabilize-device-profile'],
-              values.claudeHeaderStabilizeDeviceProfile
-            );
-          }
-          deleteIfMapEmpty(doc, ['oauth', 'providers', 'claude', 'header-defaults']);
-        }
-
-        const codexHeadersDirty =
-          dirtyFields.has('codexHeaderUserAgent') || dirtyFields.has('codexHeaderBetaFeatures');
-        if (codexHeadersDirty) {
-          ensureMapInDoc(doc, ['oauth', 'providers', 'codex', 'header-defaults']);
-          if (dirtyFields.has('codexHeaderUserAgent')) {
-            setStringInDoc(
-              doc,
-              ['oauth', 'providers', 'codex', 'header-defaults', 'user-agent'],
-              values.codexHeaderUserAgent
-            );
-          }
-          if (dirtyFields.has('codexHeaderBetaFeatures')) {
-            setStringInDoc(
-              doc,
-              ['oauth', 'providers', 'codex', 'header-defaults', 'beta-features'],
-              values.codexHeaderBetaFeatures
-            );
-          }
-          deleteIfMapEmpty(doc, ['oauth', 'providers', 'codex', 'header-defaults']);
-        }
-
-        const quotaDirty =
-          dirtyFields.has('quotaSwitchProject') ||
-          dirtyFields.has('quotaSwitchPreviewModel') ||
-          dirtyFields.has('quotaAntigravityCredits');
-        if (quotaDirty) {
-          ensureMapInDoc(doc, ['quota-exceeded']);
-          if (dirtyFields.has('quotaSwitchProject')) {
-            doc.setIn(['quota-exceeded', 'switch-project'], values.quotaSwitchProject);
-          }
-          if (dirtyFields.has('quotaSwitchPreviewModel')) {
-            doc.setIn(['quota-exceeded', 'switch-preview-model'], values.quotaSwitchPreviewModel);
-          }
-          if (dirtyFields.has('quotaAntigravityCredits')) {
-            doc.setIn(
-              ['oauth', 'providers', 'antigravity', 'antigravity-credits'],
-              values.quotaAntigravityCredits
-            );
-          }
-          deleteIfMapEmpty(doc, ['quota-exceeded']);
-        }
-
-        const routingDirty =
-          dirtyFields.has('routingStrategy') ||
-          dirtyFields.has('routingSessionAffinity') ||
-          dirtyFields.has('routingSessionAffinityTTL');
-        if (routingDirty) {
-          ensureMapInDoc(doc, ['routing']);
-          if (dirtyFields.has('routingStrategy')) {
-            doc.setIn(['routing', 'strategy'], values.routingStrategy);
-          }
-          if (dirtyFields.has('routingSessionAffinity')) {
-            setBooleanInDoc(doc, ['routing', 'session-affinity'], values.routingSessionAffinity);
-          }
-          if (dirtyFields.has('routingSessionAffinityTTL')) {
-            setStringInDoc(
-              doc,
-              ['routing', 'session-affinity-ttl'],
-              values.routingSessionAffinityTTL
-            );
-          }
-          deleteIfMapEmpty(doc, ['routing']);
-        }
-
-        const keepaliveSeconds =
-          typeof values.streaming?.keepaliveSeconds === 'string'
-            ? values.streaming.keepaliveSeconds
-            : '';
-        const bootstrapRetries =
-          typeof values.streaming?.bootstrapRetries === 'string'
-            ? values.streaming.bootstrapRetries
-            : '';
-        const nonstreamKeepaliveInterval =
-          typeof values.streaming?.nonstreamKeepaliveInterval === 'string'
-            ? values.streaming.nonstreamKeepaliveInterval
-            : '';
-
-        const streamingDirty =
-          dirtyFields.has('streaming.keepaliveSeconds') ||
-          dirtyFields.has('streaming.bootstrapRetries');
-        if (streamingDirty) {
-          ensureMapInDoc(doc, ['requests', 'streaming']);
-          if (dirtyFields.has('streaming.keepaliveSeconds')) {
-            setIntFromStringInDoc(
-              doc,
-              ['requests', 'streaming', 'keepalive-seconds'],
-              keepaliveSeconds
-            );
-          }
-          if (dirtyFields.has('streaming.bootstrapRetries')) {
-            setIntFromStringInDoc(
-              doc,
-              ['requests', 'streaming', 'bootstrap-retries'],
-              bootstrapRetries
-            );
-          }
-          deleteIfMapEmpty(doc, ['requests', 'streaming']);
-        }
-
-        if (dirtyFields.has('streaming.nonstreamKeepaliveInterval')) {
-          setIntFromStringInDoc(
-            doc,
-            ['requests', 'nonstream-keepalive-interval'],
-            nonstreamKeepaliveInterval
-          );
-        }
-
+        writeSections(doc, values, baselineValues, dirtyFields);
         if (hasPayloadDirtyFields(dirtyFields)) {
           ensureMapInDoc(doc, ['requests', 'payload']);
-          if (dirtyFields.has('payloadDefaultRules')) {
-            syncPayloadRuleSequence(
-              doc,
-              'default',
-              payloadBaseline.payloadDefaultRules,
-              values.payloadDefaultRules,
-              false
-            );
-          }
-          if (dirtyFields.has('payloadDefaultRawRules')) {
-            syncPayloadRuleSequence(
-              doc,
-              'default-raw',
-              payloadBaseline.payloadDefaultRawRules,
-              values.payloadDefaultRawRules,
-              true
-            );
-          }
-          if (dirtyFields.has('payloadOverrideRules')) {
-            syncPayloadRuleSequence(
-              doc,
-              'override',
-              payloadBaseline.payloadOverrideRules,
-              values.payloadOverrideRules,
-              false
-            );
-          }
-          if (dirtyFields.has('payloadOverrideRawRules')) {
-            syncPayloadRuleSequence(
-              doc,
-              'override-raw',
-              payloadBaseline.payloadOverrideRawRules,
-              values.payloadOverrideRawRules,
-              true
-            );
-          }
-          if (dirtyFields.has('payloadFilterRules')) {
-            syncPayloadFilterSequence(
-              doc,
-              payloadBaseline.payloadFilterRules,
-              values.payloadFilterRules
-            );
+          for (const entry of PAYLOAD_FIELDS) {
+            if (dirtyFields.has(entry.field)) {
+              syncPayloadSection(doc, entry, payloadBaseline, values);
+            }
           }
           deleteIfMapEmpty(doc, ['requests', 'payload']);
         }
@@ -2117,8 +1405,8 @@ export function useVisualConfig() {
         if (target === 'server' && rebasedPayload && hasPayloadDirtyFields(dirtyFields)) {
           // The retained AST preserves local lineage, but must never silently replace a
           // list another client changed after recovery (including unknown model fields).
-          const paths = PAYLOAD_DIRTY_FIELDS.flatMap((field, index) =>
-            dirtyFields.has(field) ? [['requests', 'payload', PAYLOAD_SECTIONS[index]]] : []
+          const paths = PAYLOAD_FIELDS.flatMap(({ field, section }) =>
+            dirtyFields.has(field) ? [['requests', 'payload', section]] : []
           );
           assertConfigListsUnchanged(rebasedPayload.serverYaml, draftYaml, currentYaml, paths);
         }
@@ -2150,67 +1438,25 @@ export function useVisualConfig() {
   };
 }
 
+const payloadOption = <V extends string>(value: V, name: string, defaultLabel: string) => ({
+  value,
+  labelKey: `config_management.visual.payload_rules.${name}`,
+  defaultLabel,
+});
+
 export const VISUAL_CONFIG_PROTOCOL_OPTIONS = [
-  {
-    value: '',
-    labelKey: 'config_management.visual.payload_rules.provider_default',
-    defaultLabel: 'Default',
-  },
-  {
-    value: 'openai',
-    labelKey: 'config_management.visual.payload_rules.provider_openai',
-    defaultLabel: 'OpenAI',
-  },
-  {
-    value: 'openai-response',
-    labelKey: 'config_management.visual.payload_rules.provider_openai_response',
-    defaultLabel: 'OpenAI Response',
-  },
-  {
-    value: 'gemini',
-    labelKey: 'config_management.visual.payload_rules.provider_gemini',
-    defaultLabel: 'Gemini',
-  },
-  {
-    value: 'claude',
-    labelKey: 'config_management.visual.payload_rules.provider_claude',
-    defaultLabel: 'Claude',
-  },
-  {
-    value: 'codex',
-    labelKey: 'config_management.visual.payload_rules.provider_codex',
-    defaultLabel: 'Codex',
-  },
-  {
-    value: 'antigravity',
-    labelKey: 'config_management.visual.payload_rules.provider_antigravity',
-    defaultLabel: 'Antigravity',
-  },
-] as const;
+  payloadOption('', 'provider_default', 'Default'),
+  payloadOption('openai', 'provider_openai', 'OpenAI'),
+  payloadOption('openai-response', 'provider_openai_response', 'OpenAI Response'),
+  payloadOption('gemini', 'provider_gemini', 'Gemini'),
+  payloadOption('claude', 'provider_claude', 'Claude'),
+  payloadOption('codex', 'provider_codex', 'Codex'),
+  payloadOption('antigravity', 'provider_antigravity', 'Antigravity'),
+];
 
 export const VISUAL_CONFIG_PAYLOAD_VALUE_TYPE_OPTIONS = [
-  {
-    value: 'string',
-    labelKey: 'config_management.visual.payload_rules.value_type_string',
-    defaultLabel: 'String',
-  },
-  {
-    value: 'number',
-    labelKey: 'config_management.visual.payload_rules.value_type_number',
-    defaultLabel: 'Number',
-  },
-  {
-    value: 'boolean',
-    labelKey: 'config_management.visual.payload_rules.value_type_boolean',
-    defaultLabel: 'Boolean',
-  },
-  {
-    value: 'json',
-    labelKey: 'config_management.visual.payload_rules.value_type_json',
-    defaultLabel: 'JSON',
-  },
-] as const satisfies ReadonlyArray<{
-  value: PayloadParamValueType;
-  labelKey: string;
-  defaultLabel: string;
-}>;
+  payloadOption('string', 'value_type_string', 'String'),
+  payloadOption('number', 'value_type_number', 'Number'),
+  payloadOption('boolean', 'value_type_boolean', 'Boolean'),
+  payloadOption('json', 'value_type_json', 'JSON'),
+];
