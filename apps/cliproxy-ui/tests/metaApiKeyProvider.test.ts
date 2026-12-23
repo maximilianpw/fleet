@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { metaToResource } from '../src/features/providers/adapters';
+import { providerKeyToResource } from '../src/features/providers/adapters';
 import { PROVIDER_BRAND_ORDER, PROVIDER_DESCRIPTORS } from '../src/features/providers/descriptors';
 import { MODEL_DISCOVERY_BRANDS } from '../src/features/providers/sheets/forms/useModelDiscovery';
 import { buildProviderGroups } from '../src/features/providers/useProviderWorkbench';
@@ -48,7 +48,7 @@ describe('Meta Muse API key provider', () => {
       },
     ]);
 
-    const resource = metaToResource(config.metaApiKeys![0], 0);
+    const resource = providerKeyToResource('meta', config.metaApiKeys![0], 0);
     expect(resource.brand).toBe('meta');
     expect(resource.baseUrl).toBe('https://api.meta.ai/v1');
     expect(resource.models).toEqual(['muse-spark-1.3']);

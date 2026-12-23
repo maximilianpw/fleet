@@ -50,7 +50,7 @@ describe('provider credential weight normalization', () => {
       return undefined;
     }) as typeof apiClient.put;
 
-    await providersApi.updateVertexConfig('vertex-key', 'https://vertex.example', {
+    await providersApi.updateKey('vertex', 'vertex-key', 'https://vertex.example', {
       apiKey: 'vertex-key',
       baseUrl: 'https://vertex.example',
       weight: undefined,
@@ -87,7 +87,7 @@ describe('provider credential weight normalization', () => {
     }) as typeof apiClient.put;
 
     const current = (await providersApi.getOpenAIProviders())[0];
-    await providersApi.updateOpenAIProvider('example', 0, {
+    await providersApi.updateOpenAIProvider({
       ...current,
       apiKeyEntries: [
         { ...current.apiKeyEntries[0], weight: undefined },

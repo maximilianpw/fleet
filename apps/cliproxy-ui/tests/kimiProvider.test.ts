@@ -3,28 +3,24 @@ import {
   buildCodexResponsesEndpoint,
   buildOpenAIChatCompletionsEndpoint,
 } from '../src/components/providers/utils';
-import {
-  KIMI_ANTHROPIC_BASE_URL,
-  KIMI_CHINESE_AFFILIATE_URL,
-  KIMI_DOMESTIC_ANTHROPIC_BASE_URL,
-  KIMI_DOMESTIC_BASE_URL,
-  KIMI_DOMESTIC_OPENAI_BASE_URL,
-  KIMI_INTERNATIONAL_AFFILIATE_URL,
-  KIMI_LEGACY_OPENAI_BASE_URL,
-  KIMI_OPENAI_BASE_URL,
-  buildKimiRaw,
-  getKimiAffiliateUrl,
-  getKimiProtocolUrls,
-  isKimiClaudeProvider,
-  isKimiCodexProvider,
-  isKimiOpenAIProvider,
-  resolveKimiBaseUrl,
-} from '../src/features/providers/kimi';
 import { PROVIDER_LOGOS } from '../src/features/providers/brandLogos';
 import { PROVIDER_BRAND_ORDER } from '../src/features/providers/descriptors';
-import { getSponsorProviderDefinition } from '../src/features/providers/sponsorDefinitions';
+import {
+  buildSponsorRaw,
+  getSponsorProtocolUrls,
+  getSponsorProviderDefinition,
+  isSponsorConfig,
+  resolveSponsorBaseUrl,
+} from '../src/features/providers/sponsorDefinitions';
 import { apiCallApi } from '../src/services/api/apiCall';
 import { modelsApi } from '../src/services/api/models';
+
+const KIMI_LEGACY_OPENAI_BASE_URL = 'https://api.moonshot.ai';
+const KIMI_DOMESTIC_BASE_URL = 'https://api.moonshot.cn';
+const KIMI_OPENAI_BASE_URL = 'https://api.moonshot.ai/v1';
+const KIMI_DOMESTIC_OPENAI_BASE_URL = 'https://api.moonshot.cn/v1';
+const KIMI_ANTHROPIC_BASE_URL = 'https://api.moonshot.ai/anthropic';
+const KIMI_DOMESTIC_ANTHROPIC_BASE_URL = 'https://api.moonshot.cn/anthropic';
 
 const originalApiCallRequest = apiCallApi.request;
 
@@ -34,15 +30,15 @@ afterEach(() => {
 
 describe('Kimi provider', () => {
   test('defaults to the domestic OpenAI-compatible, Claude, and Responses endpoints', () => {
-    expect(getKimiProtocolUrls(undefined)).toEqual({
+    expect(getSponsorProtocolUrls('kimi', undefined)).toEqual({
       openai: 'https://api.moonshot.cn/v1',
-      anthropic: 'https://api.moonshot.cn/anthropic',
+      claude: 'https://api.moonshot.cn/anthropic',
       codex: 'https://api.moonshot.cn/v1',
       gemini: '',
     });
-    expect(getKimiProtocolUrls(KIMI_OPENAI_BASE_URL)).toEqual({
+    expect(getSponsorProtocolUrls('kimi', KIMI_OPENAI_BASE_URL)).toEqual({
       openai: 'https://api.moonshot.ai/v1',
-      anthropic: 'https://api.moonshot.ai/anthropic',
+      claude: 'https://api.moonshot.ai/anthropic',
       codex: 'https://api.moonshot.ai/v1',
       gemini: '',
     });
@@ -52,11 +48,7 @@ describe('Kimi provider', () => {
     expect(buildCodexResponsesEndpoint(KIMI_OPENAI_BASE_URL)).toBe(
       'https://api.moonshot.ai/v1/responses'
     );
-    expect(getSponsorProviderDefinition('kimi').protocols).toEqual([
-      'openai',
-      'claude',
-      'codex',
-    ]);
+    expect(getSponsorProviderDefinition('kimi').protocols).toEqual(['openai', 'claude', 'codex']);
   });
 
   test('offers overseas and domestic URLs and maps the domestic protocol endpoints', () => {
@@ -69,15 +61,17 @@ describe('Kimi provider', () => {
       { id: 'domestic', baseUrl: KIMI_DOMESTIC_OPENAI_BASE_URL },
       { id: 'overseas', baseUrl: KIMI_OPENAI_BASE_URL },
     ]);
-    expect(resolveKimiBaseUrl(undefined)).toBe(KIMI_DOMESTIC_OPENAI_BASE_URL);
-    expect(resolveKimiBaseUrl(KIMI_DOMESTIC_BASE_URL)).toBe(KIMI_DOMESTIC_OPENAI_BASE_URL);
-    expect(resolveKimiBaseUrl(KIMI_LEGACY_OPENAI_BASE_URL)).toBe(KIMI_OPENAI_BASE_URL);
-    expect(resolveKimiBaseUrl(KIMI_DOMESTIC_ANTHROPIC_BASE_URL)).toBe(
+    expect(resolveSponsorBaseUrl('kimi', undefined)).toBe(KIMI_DOMESTIC_OPENAI_BASE_URL);
+    expect(resolveSponsorBaseUrl('kimi', KIMI_DOMESTIC_BASE_URL)).toBe(
       KIMI_DOMESTIC_OPENAI_BASE_URL
     );
-    expect(getKimiProtocolUrls(KIMI_DOMESTIC_OPENAI_BASE_URL)).toEqual({
+    expect(resolveSponsorBaseUrl('kimi', KIMI_LEGACY_OPENAI_BASE_URL)).toBe(KIMI_OPENAI_BASE_URL);
+    expect(resolveSponsorBaseUrl('kimi', KIMI_DOMESTIC_ANTHROPIC_BASE_URL)).toBe(
+      KIMI_DOMESTIC_OPENAI_BASE_URL
+    );
+    expect(getSponsorProtocolUrls('kimi', KIMI_DOMESTIC_OPENAI_BASE_URL)).toEqual({
       openai: 'https://api.moonshot.cn/v1',
-      anthropic: 'https://api.moonshot.cn/anthropic',
+      claude: 'https://api.moonshot.cn/anthropic',
       codex: 'https://api.moonshot.cn/v1',
       gemini: '',
     });
@@ -95,13 +89,6 @@ describe('Kimi provider', () => {
     expect(requestedUrl).toBe('https://api.moonshot.ai/v1/models');
   });
 
-  test('uses the domestic registration link for Chinese and the international link otherwise', () => {
-    expect(getKimiAffiliateUrl('zh-CN')).toBe(KIMI_CHINESE_AFFILIATE_URL);
-    expect(getKimiAffiliateUrl('zh-TW')).toBe(KIMI_CHINESE_AFFILIATE_URL);
-    expect(getKimiAffiliateUrl('en')).toBe(KIMI_INTERNATIONAL_AFFILIATE_URL);
-    expect(getKimiAffiliateUrl('ru')).toBe(KIMI_INTERNATIONAL_AFFILIATE_URL);
-  });
-
   test('uses the OAuth-style theme surface for its provider icon', () => {
     expect(PROVIDER_LOGOS.kimi.themeSurface).toBeTrue();
   });
@@ -112,43 +99,45 @@ describe('Kimi provider', () => {
 
   test('recognizes Kimi configs only by supported protocol endpoint', () => {
     expect(
-      isKimiOpenAIProvider({
+      isSponsorConfig('openai', {
         name: 'Kimi',
         baseUrl: 'https://custom.example.com',
       })
     ).toBeFalse();
     expect(
-      isKimiOpenAIProvider({
+      isSponsorConfig('openai', {
         name: 'moonshot',
         baseUrl: `${KIMI_OPENAI_BASE_URL}/`,
       })
     ).toBeTrue();
     expect(
-      isKimiOpenAIProvider({
+      isSponsorConfig('openai', {
         name: 'legacy-moonshot',
         baseUrl: KIMI_LEGACY_OPENAI_BASE_URL,
       })
     ).toBeTrue();
     expect(
-      isKimiOpenAIProvider({
+      isSponsorConfig('openai', {
         name: 'domestic-moonshot',
         baseUrl: KIMI_DOMESTIC_OPENAI_BASE_URL,
       })
     ).toBeTrue();
     expect(
-      isKimiClaudeProvider({ apiKey: 'sk-test', baseUrl: KIMI_ANTHROPIC_BASE_URL })
+      isSponsorConfig('claude', { apiKey: 'sk-test', baseUrl: KIMI_ANTHROPIC_BASE_URL })
     ).toBeTrue();
     expect(
-      isKimiClaudeProvider({ apiKey: 'sk-test', baseUrl: KIMI_DOMESTIC_ANTHROPIC_BASE_URL })
+      isSponsorConfig('claude', { apiKey: 'sk-test', baseUrl: KIMI_DOMESTIC_ANTHROPIC_BASE_URL })
     ).toBeTrue();
-    expect(isKimiCodexProvider({ apiKey: 'sk-test', baseUrl: KIMI_OPENAI_BASE_URL })).toBeTrue();
     expect(
-      isKimiCodexProvider({ apiKey: 'sk-test', baseUrl: KIMI_DOMESTIC_OPENAI_BASE_URL })
+      isSponsorConfig('codex', { apiKey: 'sk-test', baseUrl: KIMI_OPENAI_BASE_URL })
+    ).toBeTrue();
+    expect(
+      isSponsorConfig('codex', { apiKey: 'sk-test', baseUrl: KIMI_DOMESTIC_OPENAI_BASE_URL })
     ).toBeTrue();
   });
 
   test('aggregates only the Kimi OpenAI-compatible, Claude, and Responses configs', () => {
-    const raw = buildKimiRaw({
+    const raw = buildSponsorRaw('kimi', {
       openaiCompatibility: [
         { name: 'kimi', baseUrl: KIMI_OPENAI_BASE_URL },
         { name: 'other', baseUrl: 'https://example.com' },

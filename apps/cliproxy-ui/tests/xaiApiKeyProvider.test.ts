@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { xaiToResource } from '../src/features/providers/adapters';
+import { providerKeyToResource } from '../src/features/providers/adapters';
 import { PROVIDER_DESCRIPTORS } from '../src/features/providers/descriptors';
 import { normalizeConfigResponse } from '../src/services/api/transformers';
 
@@ -46,7 +46,7 @@ describe('xAI API key provider', () => {
       },
     ]);
 
-    const resource = xaiToResource(config.xaiApiKeys![0], 0);
+    const resource = providerKeyToResource('xai', config.xaiApiKeys![0], 0);
     expect(resource.brand).toBe('xai');
     expect(resource.baseUrl).toBe('https://api.x.ai/v1');
     expect(resource.models).toEqual(['grok-4.5']);

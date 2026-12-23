@@ -69,12 +69,12 @@ test.each(['gemini', 'interactions', 'claude', 'codex', 'meta', 'xai'] as const)
     });
     const config = normalizeProviderGroups([stored()])[0] as ProviderKeyConfig;
     const update = {
-      gemini: providersApi.updateGeminiKey,
-      interactions: providersApi.updateInteractionsKey,
-      claude: providersApi.updateClaudeConfig,
-      codex: providersApi.updateCodexConfig,
-      meta: providersApi.updateMetaConfig,
-      xai: providersApi.updateXAIConfig,
+      gemini: providersApi.updateKey.bind(null, 'gemini'),
+      interactions: providersApi.updateKey.bind(null, 'interactions'),
+      claude: providersApi.updateKey.bind(null, 'claude'),
+      codex: providersApi.updateKey.bind(null, 'codex'),
+      meta: providersApi.updateKey.bind(null, 'meta'),
+      xai: providersApi.updateKey.bind(null, 'xai'),
     }[family];
     await update(config.apiKey, config.baseUrl, { ...config, priority: 4 });
     expect((stored().keys as ProviderKeyConfig[])[0].models).toEqual([rawModel]);
@@ -109,7 +109,7 @@ test('Vertex serializes only supported model attributes with canonical thinking 
     keys: [{ 'api-key': 'fixture-key', models: [{ name: 'm', alias: 'alias' }] }],
   });
   const config = normalizeProviderGroups([stored()])[0] as ProviderKeyConfig;
-  await providersApi.updateVertexConfig(config.apiKey, undefined, {
+  await providersApi.updateKey('vertex', config.apiKey, undefined, {
     ...config,
     models: [
       {
@@ -152,7 +152,7 @@ test('OpenAI multimodal and token options round trip and can be cleared', async 
     useMaxCompletionTokens: true,
     thinking: {},
   });
-  await providersApi.updateOpenAIProvider(config.name, 0, {
+  await providersApi.updateOpenAIProvider({
     ...config,
     models: [
       {

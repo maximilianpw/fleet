@@ -11,7 +11,7 @@ describe('provider workbench editing surface', () => {
     expect(source).not.toContain('ProviderGroupsEditor');
     expect(source).toContain('<ProviderSheet');
     expect(providersApi).not.toHaveProperty('replaceGroups');
-    expect(providersApi.updateCodexConfig).toBeFunction();
+    expect(providersApi.updateKey).toBeFunction();
   });
 
   test('omits the group explanation from provider forms and locales', () => {

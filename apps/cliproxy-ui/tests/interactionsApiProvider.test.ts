@@ -5,7 +5,7 @@ import {
   getProviderUsageKey,
   INTERACTIONS_API_REVISION,
 } from '../src/components/providers/utils';
-import { interactionsToResource } from '../src/features/providers/adapters';
+import { providerKeyToResource } from '../src/features/providers/adapters';
 import { PROVIDER_BRAND_ORDER, PROVIDER_DESCRIPTORS } from '../src/features/providers/descriptors';
 import { MODEL_DISCOVERY_BRANDS } from '../src/features/providers/sheets/forms/useModelDiscovery';
 import { normalizeConfigResponse } from '../src/services/api/transformers';
@@ -65,7 +65,7 @@ describe('Interactions API key provider', () => {
       },
     ]);
 
-    const resource = interactionsToResource(config.interactionsApiKeys![0], 0);
+    const resource = providerKeyToResource('interactions', config.interactionsApiKeys![0], 0);
     expect(resource.brand).toBe('interactions');
     expect(resource.models).toEqual(['gemini-3.1-flash-lite']);
     expect(resource.selector).toEqual({

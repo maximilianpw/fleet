@@ -27,7 +27,7 @@ function backend(family: ProviderFamily, initial: Record<string, unknown>[] = []
 const key = (groups: Record<string, unknown>[]) => (groups[0].keys as Record<string, unknown>[])[0];
 test('Codex creates, disables and clears credential behavior without modifying siblings', async () => {
   const groups = backend('codex');
-  await providersApi.createCodexConfig({
+  await providersApi.createKey('codex', {
     apiKey: 'fixture-key',
     baseUrl: 'https://example.invalid',
     alphaSearch: true,
@@ -43,14 +43,14 @@ test('Codex creates, disables and clears credential behavior without modifying s
     alphaSearch: true,
     disableCodexCloaking: true,
   });
-  await providersApi.updateCodexConfig(config.apiKey, config.baseUrl, {
+  await providersApi.updateKey('codex', config.apiKey, config.baseUrl, {
     ...config,
     alphaSearch: false,
     disableCodexCloaking: false,
   });
   expect(key(groups())).toMatchObject({ 'alpha-search': false, 'disable-codex-cloaking': false });
   config = normalizeProviderGroups(groups())[0] as ProviderKeyConfig;
-  await providersApi.updateCodexConfig(config.apiKey, config.baseUrl, {
+  await providersApi.updateKey('codex', config.apiKey, config.baseUrl, {
     ...config,
     disableCodexCloaking: undefined,
   });
@@ -65,7 +65,7 @@ test.each([undefined, null])('untouched Codex defaults remain absent/null (%s)',
   const sibling = { 'api-key': 'sibling', 'alpha-search': true };
   const groups = backend('codex', [{ name: 'fixture', keys: [raw, sibling] }]);
   const config = normalizeProviderGroups(groups())[0] as ProviderKeyConfig;
-  await providersApi.updateCodexConfig(config.apiKey, undefined, {
+  await providersApi.updateKey('codex', config.apiKey, undefined, {
     ...config,
     ...pickProviderBehavior(config, 'codex'),
     weight: 3,
@@ -83,7 +83,7 @@ test('Claude system-message rebuild preserves explicit false and unrelated cloak
   ]);
   const config = normalizeProviderGroups(groups())[0] as ProviderKeyConfig;
   expect(config.rebuildMidSystemMessage).toBe(true);
-  await providersApi.updateClaudeConfig(config.apiKey, undefined, {
+  await providersApi.updateKey('claude', config.apiKey, undefined, {
     ...config,
     rebuildMidSystemMessage: false,
   });
@@ -103,7 +103,7 @@ test('OpenAI prompt cache key can be enabled on create and explicitly disabled o
   });
   const config = normalizeProviderGroups(groups(), true)[0] as OpenAIProviderConfig;
   expect(config.supportPromptCacheKey).toBe(true);
-  await providersApi.updateOpenAIProvider(config.name, 0, {
+  await providersApi.updateOpenAIProvider({
     ...config,
     supportPromptCacheKey: false,
   });
@@ -153,7 +153,7 @@ test('UI and form projection gate behavior by actual provider or sponsor protoco
 });
 test('unsupported behavior does not leak through a non-Codex API serializer', async () => {
   const groups = backend('xai');
-  await providersApi.createXAIConfig({
+  await providersApi.createKey('xai', {
     apiKey: 'fixture-key',
     baseUrl: 'https://example.invalid',
     alphaSearch: true,

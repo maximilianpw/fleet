@@ -19,7 +19,7 @@ describe('provider model thinking config', () => {
       return undefined;
     }) as typeof apiClient.put;
 
-    await providersApi.createVertexConfig({
+    await providersApi.createKey('vertex', {
       apiKey: 'vertex-key',
       models: [
         {
@@ -89,7 +89,7 @@ describe('provider model thinking config', () => {
       return undefined;
     }) as typeof apiClient.put;
 
-    await providersApi.updateCodexConfig('codex-key', 'https://example.com', {
+    await providersApi.updateKey('codex', 'codex-key', 'https://example.com', {
       apiKey: 'codex-key',
       baseUrl: 'https://example.com',
       models: [{ name: 'gpt-5-codex', alias: 'codex-latest' }],

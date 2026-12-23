@@ -8,7 +8,7 @@ import {
   getSponsorProviderDefinition,
   isMultiProtocolSponsorBrand,
   sponsorProtocolI18nKey,
-  sponsorProtocolUrl,
+  getSponsorProtocolUrls,
 } from '../sponsorDefinitions';
 import type { ProviderResource, SponsorProviderRaw } from '../types';
 import styles from './forms/sharedForm.module.scss';
@@ -34,27 +34,13 @@ export function ResourceDetailView({ resource, usageByProvider }: ResourceDetail
       (count, item) => count + (item.config.apiKeyEntries?.length ?? 0),
       0
     );
-    const codexKeyCount = raw.codex.length;
-    const geminiKeyCount = raw.gemini.length;
-    const firstKey =
-      raw.openai
-        .flatMap((item) => item.config.apiKeyEntries ?? [])
-        .find((entry) => entry.apiKey?.trim())?.apiKey ??
-      raw.codex.find((item) => item.config.apiKey?.trim())?.config.apiKey ??
-      raw.claude.find((item) => item.config.apiKey?.trim())?.config.apiKey ??
-      raw.gemini.find((item) => item.config.apiKey?.trim())?.config.apiKey;
-    const baseUrl = definition.resolveBaseUrl(
-      raw.openai[0]?.config.baseUrl ??
-        raw.codex[0]?.config.baseUrl ??
-        raw.claude[0]?.config.baseUrl ??
-        raw.gemini[0]?.config.baseUrl
-    );
-    const protocolUrls = definition.getProtocolUrls(baseUrl);
+    const firstConfig = [...raw.openai, ...raw.codex, ...raw.claude, ...raw.gemini][0]?.config;
+    const protocolUrls = getSponsorProtocolUrls(resource.brand, firstConfig?.baseUrl);
     const protocolCounts: Record<string, number> = {
       openai: openaiKeyCount,
-      codex: codexKeyCount,
+      codex: raw.codex.length,
       claude: raw.claude.length,
-      gemini: geminiKeyCount,
+      gemini: raw.gemini.length,
     };
 
     return (
@@ -72,9 +58,7 @@ export function ResourceDetailView({ resource, usageByProvider }: ResourceDetail
               <span className={styles.sponsorProtocolName}>
                 {t(`providersPage.sponsor.protocols.${sponsorProtocolI18nKey(protocol)}`)}
               </span>
-              <span className={styles.sponsorProtocolUrl}>
-                {sponsorProtocolUrl(protocolUrls, protocol)}
-              </span>
+              <span className={styles.sponsorProtocolUrl}>{protocolUrls[protocol]}</span>
             </div>
           ))}
         </div>
@@ -82,7 +66,9 @@ export function ResourceDetailView({ resource, usageByProvider }: ResourceDetail
         <dl className={styles.dl} style={{ marginTop: 16 }}>
           <div>
             <dt className={styles.dt}>{t('providersPage.detail.fields.identifier')}</dt>
-            <dd className={styles.dd}>{firstKey ? maskApiKey(firstKey) : resource.identifier}</dd>
+            <dd className={styles.dd}>
+              {resource.apiKey ? maskApiKey(resource.apiKey) : resource.identifier}
+            </dd>
           </div>
           <div>
             <dt className={styles.dt}>{t('providersPage.detail.fields.prefix')}</dt>

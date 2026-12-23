@@ -33,13 +33,13 @@ const keyOf = (group: Record<string, unknown>) => (group.keys as Record<string, 
 const row = (group: Record<string, unknown>) =>
   normalizeProviderGroups([group])[0] as ProviderKeyConfig;
 const apis = [
-  ['gemini', providersApi.updateGeminiKey],
-  ['interactions', providersApi.updateInteractionsKey],
-  ['claude', providersApi.updateClaudeConfig],
-  ['codex', providersApi.updateCodexConfig],
-  ['xai', providersApi.updateXAIConfig],
-  ['meta', providersApi.updateMetaConfig],
-  ['vertex', providersApi.updateVertexConfig],
+  ['gemini', providersApi.updateKey.bind(null, 'gemini')],
+  ['interactions', providersApi.updateKey.bind(null, 'interactions')],
+  ['claude', providersApi.updateKey.bind(null, 'claude')],
+  ['codex', providersApi.updateKey.bind(null, 'codex')],
+  ['xai', providersApi.updateKey.bind(null, 'xai')],
+  ['meta', providersApi.updateKey.bind(null, 'meta')],
+  ['vertex', providersApi.updateKey.bind(null, 'vertex')],
 ] as const;
 
 describe('provider runtime policies', () => {
@@ -93,7 +93,7 @@ describe('provider runtime policies', () => {
       };
       const stored = backend('codex', group);
       const config = row(stored());
-      await providersApi.updateCodexConfig(config.apiKey, undefined, {
+      await providersApi.updateKey('codex', config.apiKey, undefined, {
         ...config,
         ...buildRuntimePolicy(readRuntimePolicy(config)),
         weight: 3,
@@ -115,7 +115,7 @@ describe('provider runtime policies', () => {
         { status: 429, matchRegex: ['(?i)quota'], action: 'continue-and-cooldown' },
       ]),
     };
-    await providersApi.updateClaudeConfig(config.apiKey, undefined, {
+    await providersApi.updateKey('claude', config.apiKey, undefined, {
       ...config,
       ...buildRuntimePolicy(draft),
     });
@@ -127,13 +127,13 @@ describe('provider runtime policies', () => {
       { kind: 'regex', value: '(?i)quota' },
     ]);
     draft = { ...readRuntimePolicy(config), errorsMode: 'override', errorRules: [] };
-    await providersApi.updateClaudeConfig(config.apiKey, undefined, {
+    await providersApi.updateKey('claude', config.apiKey, undefined, {
       ...config,
       ...buildRuntimePolicy(draft),
     });
     expect(keyOf(stored())['request-scoped-errors']).toEqual([]);
     config = row(stored());
-    await providersApi.updateClaudeConfig(config.apiKey, undefined, {
+    await providersApi.updateKey('claude', config.apiKey, undefined, {
       ...config,
       ...buildRuntimePolicy({ ...readRuntimePolicy(config), errorsMode: 'inherit' }),
     });
@@ -155,14 +155,14 @@ describe('provider runtime policies', () => {
     let config = row(stored());
     const draft = readRuntimePolicy(config);
     const errorRules = moveErrorRule(draft.errorRules, draft.errorRules[1].id, -1);
-    await providersApi.updateCodexConfig(config.apiKey, undefined, {
+    await providersApi.updateKey('codex', config.apiKey, undefined, {
       ...config,
       ...buildRuntimePolicy({ ...draft, errorRules }),
     });
     expect(keyOf(stored())['request-scoped-errors']).toEqual([second, first]);
     config = row(stored());
     const current = readRuntimePolicy(config);
-    await providersApi.updateCodexConfig(config.apiKey, undefined, {
+    await providersApi.updateKey('codex', config.apiKey, undefined, {
       ...config,
       ...buildRuntimePolicy({ ...current, errorRules: current.errorRules.slice(1) }),
     });
@@ -177,7 +177,7 @@ describe('provider runtime policies', () => {
       'disable-cooling': false,
     });
     const config = normalizeProviderGroups([stored()], true)[0] as OpenAIProviderConfig;
-    await providersApi.updateOpenAIProvider(config.name, 0, {
+    await providersApi.updateOpenAIProvider({
       ...config,
       ...buildRuntimePolicy({ ...readRuntimePolicy(config), retry: '', cooling: 'inherit' }),
     });
@@ -203,7 +203,7 @@ describe('provider runtime policies', () => {
         keys: [raw],
       });
       const config = row(stored());
-      await providersApi.updateCodexConfig(config.apiKey, undefined, {
+      await providersApi.updateKey('codex', config.apiKey, undefined, {
         ...config,
         ...buildRuntimePolicy({
           ...readRuntimePolicy(config),
@@ -229,7 +229,7 @@ describe('provider runtime policies', () => {
     const config = row(stored());
     const draft = readRuntimePolicy(config);
     expect(validateRuntimePolicy(draft)).toBeNull();
-    await providersApi.updateClaudeConfig(config.apiKey, undefined, {
+    await providersApi.updateKey('claude', config.apiKey, undefined, {
       ...config,
       ...buildRuntimePolicy(draft),
       weight: 5,
@@ -241,7 +241,7 @@ describe('provider runtime policies', () => {
       ...edited.errorRules[0],
       matches: edited.errorRules[0].matches.map((match) => ({ ...match, value: 'changed quota' })),
     };
-    await providersApi.updateClaudeConfig(current.apiKey, undefined, {
+    await providersApi.updateKey('claude', current.apiKey, undefined, {
       ...current,
       ...buildRuntimePolicy(edited),
     });

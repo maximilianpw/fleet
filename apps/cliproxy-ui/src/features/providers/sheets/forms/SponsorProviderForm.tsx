@@ -26,7 +26,8 @@ import {
   getSponsorProviderDefinition,
   sponsorProtocolI18nKey,
   sponsorProtocolModelI18nKey,
-  sponsorProtocolUrl,
+  getSponsorProtocolUrls,
+  resolveSponsorBaseUrl,
   type SponsorProviderDefinition,
 } from '../../sponsorDefinitions';
 import type {
@@ -131,7 +132,7 @@ const getSponsorRaw = (
 const protocolUrlForEntry = (
   entry: SponsorKeyEntryInput,
   definition: SponsorProviderDefinition
-): string => sponsorProtocolUrl(definition.getProtocolUrls(entry.baseUrl), entry.protocol);
+): string => getSponsorProtocolUrls(definition.brand, entry.baseUrl)[entry.protocol];
 
 const formatUsageAmount = (value: ApiKeyFunUsageSummary['remaining'], locale: string): string => {
   if (value === null) return '--';
@@ -172,7 +173,7 @@ const sponsorEntryFromProviderKey = (
 ): SponsorKeyEntryInput => ({
   ...emptySponsorKeyEntry(definition, protocol),
   existingApiKey: config.apiKey ?? '',
-  baseUrl: definition.resolveBaseUrl(config.baseUrl),
+  baseUrl: resolveSponsorBaseUrl(definition.brand, config.baseUrl),
   proxyUrl: config.proxyUrl ?? '',
   prefix: config.prefix ?? '',
   disabled: hasDisableAllModelsRule(config.excludedModels),
@@ -192,7 +193,7 @@ const sponsorEntryFromOpenAI = (
   return {
     ...emptySponsorKeyEntry(definition, 'openai'),
     existingApiKey: firstEntry?.apiKey ?? '',
-    baseUrl: definition.resolveBaseUrl(config.baseUrl),
+    baseUrl: resolveSponsorBaseUrl(definition.brand, config.baseUrl),
     proxyUrl: firstEntry?.proxyUrl ?? '',
     prefix: config.prefix ?? '',
     disabled: config.disabled === true,
@@ -456,7 +457,8 @@ function SponsorKeyEntryCard({
               </span>
               <div className={styles.sponsorUrlOptions} role="radiogroup">
                 {definition.baseUrlOptions.map((option) => {
-                  const checked = definition.resolveBaseUrl(entry.baseUrl) === option.baseUrl;
+                  const checked =
+                    resolveSponsorBaseUrl(definition.brand, entry.baseUrl) === option.baseUrl;
                   const className = [
                     styles.sponsorUrlOption,
                     checked ? styles.sponsorUrlOptionActive : '',

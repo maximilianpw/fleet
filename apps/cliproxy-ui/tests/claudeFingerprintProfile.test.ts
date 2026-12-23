@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { claudeToResource } from '../src/features/providers/adapters';
+import { providerKeyToResource } from '../src/features/providers/adapters';
 import { normalizeConfigResponse } from '../src/services/api/transformers';
 
 describe('Claude fingerprint profile', () => {
@@ -23,6 +23,8 @@ describe('Claude fingerprint profile', () => {
         fingerprintProfile: 'claude-code-cli',
       },
     ]);
-    expect(claudeToResource(config.claudeApiKeys![0], 0).flags.claudeCodeCliProfile).toBe(true);
+    expect(
+      providerKeyToResource('claude', config.claudeApiKeys![0], 0).flags.claudeCodeCliProfile
+    ).toBe(true);
   });
 });

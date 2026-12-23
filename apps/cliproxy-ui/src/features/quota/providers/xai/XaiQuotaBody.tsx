@@ -3,14 +3,16 @@
  * 周/月账单水位条、按量付费余额。
  */
 
-import { useMemo } from 'react';
-import { useTranslation } from 'react-i18next';
 import type { XaiBillingSummary, XaiQuotaState } from '@/types';
 import { buildResetDisplay, formatQuotaResetTime, parseIsoToMs } from '@/utils/quota';
-import { useNow } from '@/hooks/useNow';
-import { QuotaMeter } from '../../components/QuotaMeter';
-import { QuotaResetLabel } from '../../components/QuotaResetLabel';
-import { XAI_WEEKLY_ROW_ID, collectQuotaRowInstants, pickUrgentRowId } from '../../resetSchedule';
+import {
+  clampPercent,
+  QuotaFact,
+  QuotaRow,
+  remainingPercent,
+  useQuotaClock,
+} from '../../components/QuotaRow';
+import { XAI_WEEKLY_ROW_ID } from '../../resetSchedule';
 import type { QuotaBodyProps } from '../../types';
 
 const formatUsdFromCents = (cents: number | null): string => {
@@ -21,26 +23,11 @@ const formatUsdFromCents = (cents: number | null): string => {
   }).format(cents / 100);
 };
 
-const formatXaiRemainingAmount = (billing: XaiBillingSummary): string => {
-  const remainingCents =
-    billing.monthlyLimitCents !== null && billing.includedUsedCents !== null
-      ? Math.max(0, billing.monthlyLimitCents - billing.includedUsedCents)
-      : null;
-  const remaining = formatUsdFromCents(remainingCents);
-  const limit = formatUsdFromCents(billing.monthlyLimitCents);
-  if (billing.monthlyLimitCents === null) return remaining;
-  return `${remaining} / ${limit}`;
-};
-
-const formatXaiOnDemandAmount = (billing: XaiBillingSummary): string => {
-  const remainingCents =
-    billing.onDemandCapCents !== null && billing.onDemandUsedCents !== null
-      ? Math.max(0, billing.onDemandCapCents - billing.onDemandUsedCents)
-      : null;
-  const remaining = formatUsdFromCents(remainingCents);
-  const cap = formatUsdFromCents(billing.onDemandCapCents);
-  if (billing.onDemandCapCents === null) return remaining;
-  return `${remaining} / ${cap}`;
+const formatAmount = (limitCents: number | null, usedCents: number | null): string => {
+  const remaining = formatUsdFromCents(
+    limitCents !== null && usedCents !== null ? Math.max(0, limitCents - usedCents) : null
+  );
+  return limitCents === null ? remaining : `${remaining} / ${formatUsdFromCents(limitCents)}`;
 };
 
 const formatXaiPercent = (value: number | null): string => {
@@ -73,16 +60,9 @@ const resolveXaiPlan = (
 };
 
 export function XaiQuotaBody({ quota, classes }: QuotaBodyProps<XaiQuotaState>) {
-  const { t, i18n } = useTranslation();
-  // Ahead of the early return below — hooks cannot be conditional.
-  const now = useNow();
-  const locale = i18n.resolvedLanguage;
   // Only the weekly limit is a quota window; the monthly figure is a billing
   // cycle, so it is never the row that "recovers first".
-  const weeklySoon = useMemo(
-    () => pickUrgentRowId(collectQuotaRowInstants('xai', quota), now) === XAI_WEEKLY_ROW_ID,
-    [quota, now]
-  );
+  const { t, now, locale, urgentRowId } = useQuotaClock('xai', quota);
   const billing = quota.billing;
 
   if (!billing) {
@@ -109,36 +89,22 @@ export function XaiQuotaBody({ quota, classes }: QuotaBodyProps<XaiQuotaState>) 
     );
   }
 
-  const clampedUsed =
-    billing.usedPercent === null ? null : Math.max(0, Math.min(100, billing.usedPercent));
-  const remaining = clampedUsed === null ? null : Math.max(0, Math.min(100, 100 - clampedUsed));
-  const percentLabel = formatXaiPercent(remaining);
-  const amountLabel = formatXaiRemainingAmount(billing);
-  const resetLabel = formatQuotaResetTime(billing.billingPeriodEnd);
+  const remaining = remainingPercent(billing.usedPercent);
   // The monthly row is a billing cycle, so it carries no resetAtMs (that field
   // is derived from periodEnd, the weekly quota window). Parse for the
   // countdown; the summary keeps the two periods deliberately distinct.
   const monthlyResetDisplay = buildResetDisplay(
-    resetLabel,
+    formatQuotaResetTime(billing.billingPeriodEnd),
     parseIsoToMs(billing.billingPeriodEnd),
     now,
     locale
   );
-  const onDemandCap = billing.onDemandCapCents ?? 0;
-  const clampedOnDemandUsed =
-    billing.onDemandUsedPercent === null
-      ? null
-      : Math.max(0, Math.min(100, billing.onDemandUsedPercent));
-  const onDemandRemaining =
-    clampedOnDemandUsed === null ? null : Math.max(0, Math.min(100, 100 - clampedOnDemandUsed));
-  const onDemandPercentLabel = formatXaiPercent(onDemandRemaining);
-  const onDemandAmountLabel = formatXaiOnDemandAmount(billing);
+  const onDemandRemaining = remainingPercent(billing.onDemandUsedPercent);
   const plan = resolveXaiPlan(billing.monthlyLimitCents);
   const weeklyUsed =
     billing.periodType === 'weekly' && billing.usagePercent !== null
-      ? Math.max(0, Math.min(100, billing.usagePercent))
+      ? clampPercent(billing.usagePercent)
       : null;
-  const weeklyRemaining = weeklyUsed === null ? null : Math.max(0, Math.min(100, 100 - weeklyUsed));
   const weeklyResetLabel = formatQuotaResetTime(billing.periodEnd);
   const weeklyResetDisplay = buildResetDisplay(
     weeklyResetLabel === '-' ? null : t('xai_quota.reset_at', { time: weeklyResetLabel }),
@@ -173,19 +139,23 @@ export function XaiQuotaBody({ quota, classes }: QuotaBodyProps<XaiQuotaState>) 
       {(subscriptionLabel || headerReset) && (
         <div className={classes.codexPlan}>
           {subscriptionLabel && (
-            <span className={classes.codexPlanItem}>
-              <span className={classes.codexPlanLabel}>{t('xai_quota.plan_label')}</span>
-              <span className={subscriptionClass}>{subscriptionLabel}</span>
-            </span>
+            <QuotaFact
+              classes={classes}
+              label={t('xai_quota.plan_label')}
+              value={subscriptionLabel}
+              valueClass={subscriptionClass}
+            />
           )}
           {headerReset && (
-            <span className={classes.codexPlanItem}>
-              <span className={classes.codexPlanLabel}>{t('xai_quota.resets_label')}</span>
-              <span className={classes.codexPlanValue}>{headerReset.absolute}</span>
+            <QuotaFact
+              classes={classes}
+              label={t('xai_quota.resets_label')}
+              value={headerReset.absolute}
+            >
               {headerReset.relative && (
                 <span className={classes.quotaResetRelative}>{headerReset.relative}</span>
               )}
-            </span>
+            </QuotaFact>
           )}
         </div>
       )}
@@ -198,65 +168,42 @@ export function XaiQuotaBody({ quota, classes }: QuotaBodyProps<XaiQuotaState>) 
         </div>
       )}
       {hasWeeklyData && (
-        <div
-          className={classes.quotaRow}
-          title={weeklySoon ? t('quota_management.soonest_row_hint') : undefined}
-        >
-          <div className={classes.quotaRowHeader}>
-            <span className={classes.quotaModel}>{t('xai_quota.weekly_limit')}</span>
-            <div className={classes.quotaMeta}>
-              <span className={classes.quotaPercent}>
-                {weeklyUsed === null
-                  ? t('xai_quota.usage_unavailable')
-                  : t('xai_quota.used_percent', { percent: formatXaiPercent(weeklyUsed) })}
-              </span>
-              {weeklyResetDisplay && (
-                <QuotaResetLabel display={weeklyResetDisplay} classes={classes} soon={weeklySoon} />
-              )}
-            </div>
-          </div>
-          {weeklyRemaining !== null && (
-            <QuotaMeter percent={weeklyRemaining} classes={classes} index={0} />
-          )}
-        </div>
+        <QuotaRow
+          classes={classes}
+          label={t('xai_quota.weekly_limit')}
+          value={
+            weeklyUsed === null
+              ? t('xai_quota.usage_unavailable')
+              : t('xai_quota.used_percent', { percent: formatXaiPercent(weeklyUsed) })
+          }
+          reset={weeklyResetDisplay}
+          soon={urgentRowId === XAI_WEEKLY_ROW_ID}
+          percent={remainingPercent(weeklyUsed)}
+          showMeter={weeklyUsed !== null}
+          index={0}
+        />
       )}
-      {billing.productUsage.map((item, index) => {
-        const used =
-          item.usagePercent === null ? null : Math.max(0, Math.min(100, item.usagePercent));
-        const remainingPercent = used === null ? null : Math.max(0, Math.min(100, 100 - used));
-        return (
-          <div key={`product-${item.product}`} className={classes.quotaRow}>
-            <div className={classes.quotaRowHeader}>
-              <span className={classes.quotaModel}>
-                {t('xai_quota.product_usage', { product: item.product })}
-              </span>
-              <div className={classes.quotaMeta}>
-                <span className={classes.quotaPercent}>
-                  {t('xai_quota.used_percent', {
-                    percent: formatXaiPercent(used),
-                  })}
-                </span>
-              </div>
-            </div>
-            <QuotaMeter percent={remainingPercent} classes={classes} index={index + 1} />
-          </div>
-        );
-      })}
-      {onDemandCap > 0 ? (
-        <div className={classes.quotaRow}>
-          <div className={classes.quotaRowHeader}>
-            <span className={classes.quotaModel}>{t('xai_quota.pay_as_you_go_label')}</span>
-            <div className={classes.quotaMeta}>
-              <span className={classes.quotaPercent}>{onDemandPercentLabel}</span>
-              <span className={classes.quotaAmount}>{onDemandAmountLabel}</span>
-            </div>
-          </div>
-          <QuotaMeter
-            percent={onDemandRemaining}
-            classes={classes}
-            index={billing.productUsage.length + 1}
-          />
-        </div>
+      {billing.productUsage.map(({ product, usagePercent }, index) => (
+        <QuotaRow
+          key={`product-${product}`}
+          classes={classes}
+          label={t('xai_quota.product_usage', { product })}
+          value={t('xai_quota.used_percent', {
+            percent: formatXaiPercent(usagePercent === null ? null : clampPercent(usagePercent)),
+          })}
+          percent={remainingPercent(usagePercent)}
+          index={index + 1}
+        />
+      ))}
+      {(billing.onDemandCapCents ?? 0) > 0 ? (
+        <QuotaRow
+          classes={classes}
+          label={t('xai_quota.pay_as_you_go_label')}
+          value={formatXaiPercent(onDemandRemaining)}
+          amount={formatAmount(billing.onDemandCapCents, billing.onDemandUsedCents)}
+          percent={onDemandRemaining}
+          index={billing.productUsage.length + 1}
+        />
       ) : (
         <div className={classes.codexPlan}>
           <span className={classes.codexPlanLabel}>{t('xai_quota.pay_as_you_go_label')}</span>
@@ -264,23 +211,15 @@ export function XaiQuotaBody({ quota, classes }: QuotaBodyProps<XaiQuotaState>) 
         </div>
       )}
       {hasMonthlyData && (
-        <div className={classes.quotaRow}>
-          <div className={classes.quotaRowHeader}>
-            <span className={classes.quotaModel}>{t('xai_quota.monthly_credits')}</span>
-            <div className={classes.quotaMeta}>
-              <span className={classes.quotaPercent}>{percentLabel}</span>
-              <span className={classes.quotaAmount}>{amountLabel}</span>
-              {monthlyResetDisplay && (
-                <QuotaResetLabel display={monthlyResetDisplay} classes={classes} />
-              )}
-            </div>
-          </div>
-          <QuotaMeter
-            percent={remaining}
-            classes={classes}
-            index={billing.productUsage.length + 2}
-          />
-        </div>
+        <QuotaRow
+          classes={classes}
+          label={t('xai_quota.monthly_credits')}
+          value={formatXaiPercent(remaining)}
+          amount={formatAmount(billing.monthlyLimitCents, billing.includedUsedCents)}
+          reset={monthlyResetDisplay}
+          percent={remaining}
+          index={billing.productUsage.length + 2}
+        />
       )}
     </>
   );

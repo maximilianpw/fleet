@@ -1,39 +1,4 @@
-import {
-  APIKEY_FUN_AFFILIATE_URL,
-  APIKEY_FUN_BASE_URL_OPTIONS,
-  APIKEY_FUN_DASHBOARD_URL,
-  APIKEY_FUN_DISPLAY_NAME,
-  APIKEY_FUN_PROTOCOLS,
-  APIKEY_FUN_PROVIDER_NAME,
-  getApiKeyFunProtocolUrls,
-  resolveApiKeyFunBaseUrl,
-} from './sponsor';
-import {
-  FENNO_AI_AFFILIATE_URL,
-  FENNO_AI_BASE_URL_OPTIONS,
-  FENNO_AI_DISPLAY_NAME,
-  FENNO_AI_PROTOCOL_LABELS,
-  FENNO_AI_PROVIDER_NAME,
-  getFennoAIProtocolUrls,
-  resolveFennoAIBaseUrl,
-} from './fennoAI';
-import {
-  QINIU_CLOUD_AFFILIATE_URL,
-  QINIU_CLOUD_BASE_URL_OPTIONS,
-  QINIU_CLOUD_DISPLAY_NAME,
-  QINIU_CLOUD_PROTOCOL_LABELS,
-  QINIU_CLOUD_PROVIDER_NAME,
-  getQiniuCloudProtocolUrls,
-  resolveQiniuCloudBaseUrl,
-} from './qiniuCloud';
-import {
-  KIMI_BASE_URL_OPTIONS,
-  KIMI_DISPLAY_NAME,
-  KIMI_PROTOCOL_LABELS,
-  KIMI_PROVIDER_NAME,
-  getKimiProtocolUrls,
-  resolveKimiBaseUrl,
-} from './kimi';
+import type { Config, GeminiKeyConfig, OpenAIProviderConfig, ProviderKeyConfig } from '@/types';
 import type {
   ProviderBrand,
   SponsorProtocol,
@@ -41,98 +6,164 @@ import type {
   SponsorProviderRaw,
 } from './types';
 
-export interface SponsorProtocolUrls {
-  anthropic: string;
-  openai: string;
-  codex: string;
-  gemini: string;
-}
+type BaseUrl = string | undefined | null;
+export type SponsorProtocolUrls = Record<SponsorProtocol, string>;
 
-export interface SponsorBaseUrlOption {
+interface SponsorBaseUrlOption {
   id: string;
   descriptionKey?: string;
   baseUrl: string;
-  openaiBaseUrl: string;
-  codexBaseUrl: string;
-  anthropicBaseUrl: string;
-  geminiBaseUrl: string;
+  urls: SponsorProtocolUrls;
+  /** Unversioned OpenAI URL that older configs still use. */
+  legacyUrl?: string;
 }
 
 export interface SponsorProviderDefinition {
   brand: SponsorProviderBrand;
   displayName: string;
-  providerName: string;
-  affiliateUrl?: string;
-  dashboardUrl?: string;
   protocols: readonly SponsorProtocol[];
   protocolLabels: readonly string[];
   defaultProtocol: SponsorProtocol;
+  /** The first option is the default. */
   baseUrlOptions: readonly SponsorBaseUrlOption[];
   supportsUsageCheck: boolean;
-  resolveBaseUrl: (value: string | undefined | null) => string;
-  getProtocolUrls: (value: string | undefined | null) => SponsorProtocolUrls;
 }
+
+const option = (id: string, host: string, descriptionKey?: string): SponsorBaseUrlOption => ({
+  id,
+  descriptionKey,
+  baseUrl: host,
+  urls: { openai: `${host}/v1`, codex: `${host}/v1`, claude: host, gemini: host },
+});
+
+const kimiOption = (id: string, host: string): SponsorBaseUrlOption => ({
+  id,
+  descriptionKey: id,
+  baseUrl: `${host}/v1`,
+  urls: { openai: `${host}/v1`, codex: `${host}/v1`, claude: `${host}/anthropic`, gemini: '' },
+  legacyUrl: host,
+});
 
 const SPONSOR_DEFINITIONS: Record<SponsorProviderBrand, SponsorProviderDefinition> = {
   apikeyFun: {
     brand: 'apikeyFun',
-    displayName: APIKEY_FUN_DISPLAY_NAME,
-    providerName: APIKEY_FUN_PROVIDER_NAME,
-    affiliateUrl: APIKEY_FUN_AFFILIATE_URL,
-    dashboardUrl: APIKEY_FUN_DASHBOARD_URL,
+    displayName: 'APIKEY.FUN',
     protocols: ['codex', 'claude', 'openai'],
-    protocolLabels: APIKEY_FUN_PROTOCOLS,
+    protocolLabels: ['anthropic', 'openai', 'codexResponses'],
     defaultProtocol: 'codex',
-    baseUrlOptions: APIKEY_FUN_BASE_URL_OPTIONS,
+    baseUrlOptions: [
+      option('standard', 'https://api.apikey.fan'),
+      option('direct', 'https://slb.apikey.fan'),
+    ],
     supportsUsageCheck: true,
-    resolveBaseUrl: resolveApiKeyFunBaseUrl,
-    getProtocolUrls: getApiKeyFunProtocolUrls,
   },
   fennoAI: {
     brand: 'fennoAI',
-    displayName: FENNO_AI_DISPLAY_NAME,
-    providerName: FENNO_AI_PROVIDER_NAME,
-    affiliateUrl: FENNO_AI_AFFILIATE_URL,
+    displayName: 'FennoAI',
+    // No OpenAI: matching entries stay in the generic group, where they can be edited.
     protocols: ['codex', 'claude'],
-    protocolLabels: FENNO_AI_PROTOCOL_LABELS,
+    protocolLabels: ['codexResponses', 'anthropic'],
     defaultProtocol: 'codex',
-    baseUrlOptions: FENNO_AI_BASE_URL_OPTIONS,
+    baseUrlOptions: [option('standard', 'https://api.fenno.ai')],
     supportsUsageCheck: false,
-    resolveBaseUrl: resolveFennoAIBaseUrl,
-    getProtocolUrls: getFennoAIProtocolUrls,
   },
   qiniuCloud: {
     brand: 'qiniuCloud',
-    displayName: QINIU_CLOUD_DISPLAY_NAME,
-    providerName: QINIU_CLOUD_PROVIDER_NAME,
-    affiliateUrl: QINIU_CLOUD_AFFILIATE_URL,
+    displayName: '七牛云',
     protocols: ['openai', 'claude', 'gemini', 'codex'],
-    protocolLabels: QINIU_CLOUD_PROTOCOL_LABELS,
+    protocolLabels: ['openai', 'anthropic', 'gemini', 'codexResponses'],
     defaultProtocol: 'openai',
-    baseUrlOptions: QINIU_CLOUD_BASE_URL_OPTIONS,
+    baseUrlOptions: [
+      option('domestic', 'https://api.qnaigc.com', 'domestic'),
+      option('overseas', 'https://api.modelink.ai', 'overseas'),
+    ],
     supportsUsageCheck: false,
-    resolveBaseUrl: resolveQiniuCloudBaseUrl,
-    getProtocolUrls: getQiniuCloudProtocolUrls,
   },
   kimi: {
     brand: 'kimi',
-    displayName: KIMI_DISPLAY_NAME,
-    providerName: KIMI_PROVIDER_NAME,
+    displayName: 'Kimi',
     protocols: ['openai', 'claude', 'codex'],
-    protocolLabels: KIMI_PROTOCOL_LABELS,
+    protocolLabels: ['openai', 'anthropic', 'codexResponses'],
     defaultProtocol: 'openai',
-    baseUrlOptions: KIMI_BASE_URL_OPTIONS,
+    baseUrlOptions: [
+      kimiOption('domestic', 'https://api.moonshot.cn'),
+      kimiOption('overseas', 'https://api.moonshot.ai'),
+    ],
     supportsUsageCheck: false,
-    resolveBaseUrl: resolveKimiBaseUrl,
-    getProtocolUrls: getKimiProtocolUrls,
   },
 };
 
+export const getSponsorProviderDefinition = (
+  brand: SponsorProviderBrand
+): SponsorProviderDefinition => SPONSOR_DEFINITIONS[brand];
+
 export const isMultiProtocolSponsorBrand = (brand: ProviderBrand): brand is SponsorProviderBrand =>
-  brand === 'apikeyFun' ||
-  brand === 'fennoAI' ||
-  brand === 'qiniuCloud' ||
-  brand === 'kimi';
+  brand in SPONSOR_DEFINITIONS;
+
+const normalizeBaseUrl = (value: BaseUrl): string =>
+  String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\/+$/, '');
+
+const findOption = ({ baseUrlOptions }: SponsorProviderDefinition, value: BaseUrl) => {
+  const url = normalizeBaseUrl(value);
+  return (
+    baseUrlOptions.find(
+      ({ baseUrl, urls, legacyUrl }) =>
+        url && [baseUrl, legacyUrl, ...Object.values(urls)].includes(url)
+    ) ?? baseUrlOptions[0]
+  );
+};
+
+export const resolveSponsorBaseUrl = (brand: SponsorProviderBrand, value: BaseUrl): string =>
+  findOption(SPONSOR_DEFINITIONS[brand], value).baseUrl;
+
+export const getSponsorProtocolUrls = (
+  brand: SponsorProviderBrand,
+  value: BaseUrl
+): SponsorProtocolUrls => findOption(SPONSOR_DEFINITIONS[brand], value).urls;
+
+/** Sponsors own configs by endpoint, never by name, so custom endpoints stay generic. */
+const isOwnedBy = (
+  { protocols, baseUrlOptions }: SponsorProviderDefinition,
+  protocol: SponsorProtocol,
+  { baseUrl }: { baseUrl?: string }
+): boolean => {
+  const url = normalizeBaseUrl(baseUrl);
+  return (
+    protocols.includes(protocol) &&
+    baseUrlOptions.some(
+      ({ urls, legacyUrl }) =>
+        url === urls[protocol] || (protocol === 'openai' && url === legacyUrl)
+    )
+  );
+};
+
+export const isSponsorConfig = (protocol: SponsorProtocol, config: { baseUrl?: string }) =>
+  Object.values(SPONSOR_DEFINITIONS).some((definition) => isOwnedBy(definition, protocol, config));
+
+export const buildSponsorRaw = (
+  brand: SponsorProviderBrand,
+  config: Config | null | undefined
+): SponsorProviderRaw => {
+  const owned = <T extends OpenAIProviderConfig | ProviderKeyConfig | GeminiKeyConfig>(
+    protocol: SponsorProtocol,
+    items: T[] | undefined
+  ) =>
+    (items ?? [])
+      .map((item, index) => ({
+        config: item,
+        index: ('sourceIndex' in item ? item.sourceIndex : undefined) ?? index,
+      }))
+      .filter((item) => isOwnedBy(SPONSOR_DEFINITIONS[brand], protocol, item.config));
+  return {
+    openai: owned('openai', config?.openaiCompatibility),
+    claude: owned('claude', config?.claudeApiKeys),
+    codex: owned('codex', config?.codexApiKeys),
+    gemini: owned('gemini', config?.geminiApiKeys),
+  };
+};
 
 export type SponsorAggregationConflict = 'multiple-configs' | 'multiple-openai-keys';
 
@@ -157,10 +188,6 @@ export const getSponsorAggregationConflict = (
   return openAIKeyCount > 1 ? 'multiple-openai-keys' : null;
 };
 
-export const getSponsorProviderDefinition = (
-  brand: SponsorProviderBrand
-): SponsorProviderDefinition => SPONSOR_DEFINITIONS[brand];
-
 export const sponsorProtocolI18nKey = (
   protocol: SponsorProtocol
 ): 'openai' | 'codexResponses' | 'anthropic' | 'gemini' => {
@@ -178,13 +205,3 @@ export const sponsorProtocolModelI18nKey = (
 
 export const discoveryBrandForSponsorProtocol = (protocol: SponsorProtocol): ProviderBrand =>
   protocol === 'openai' ? 'openaiCompatibility' : protocol;
-
-export const sponsorProtocolUrl = (
-  urls: SponsorProtocolUrls,
-  protocol: SponsorProtocol
-): string => {
-  if (protocol === 'claude') return urls.anthropic;
-  if (protocol === 'codex') return urls.codex;
-  if (protocol === 'gemini') return urls.gemini;
-  return urls.openai;
-};

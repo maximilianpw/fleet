@@ -81,135 +81,72 @@ const applyPolicyIntent = (
   }
 };
 
-const serializeProviderKey = (config: ProviderKeyConfig, family: ProviderFamily) => {
-  const payload: Record<string, unknown> = {
-    'api-key': config.apiKey,
-    ...serializeRuntimePolicy(config),
-  };
-  if (config.priority !== undefined) payload.priority = config.priority;
-  if (config.weight !== undefined) payload.weight = config.weight;
-  if (config.prefix?.trim()) payload.prefix = config.prefix.trim();
-  if (config.baseUrl) payload['base-url'] = config.baseUrl;
-  if (config.websockets !== undefined) payload.websockets = config.websockets;
-  if (family === 'codex') {
-    if (config.alphaSearch !== undefined) payload['alpha-search'] = config.alphaSearch;
-    if (config.disableCodexCloaking !== undefined)
-      payload['disable-codex-cloaking'] = config.disableCodexCloaking;
-  }
-  if (family === 'claude' && config.rebuildMidSystemMessage !== undefined) {
-    payload['rebuild-mid-system-message'] = config.rebuildMidSystemMessage;
-  }
-  if (config.proxyUrl) payload['proxy-url'] = config.proxyUrl;
-  if (config.disableCooling !== undefined) payload['disable-cooling'] = config.disableCooling;
-  const headers = serializeHeaders(config.headers);
-  if (headers) payload.headers = headers;
-  const models = serializeModelAliases(config.models);
-  if (models && models.length) payload.models = models;
-  if (config.excludedModels && config.excludedModels.length) {
-    payload['excluded-models'] = config.excludedModels;
-  }
-  if (config.cloak) {
-    const cloakPayload: Record<string, unknown> = {};
-    const mode = config.cloak.mode?.trim();
-    if (mode) cloakPayload.mode = mode;
-    if (config.cloak.strictMode !== undefined)
-      cloakPayload['strict-mode'] = config.cloak.strictMode;
-    if (config.cloak.sensitiveWords && config.cloak.sensitiveWords.length) {
-      cloakPayload['sensitive-words'] = config.cloak.sensitiveWords;
-    }
-    if (config.cloak.cacheUserId) {
-      cloakPayload['cache-user-id'] = true;
-    }
-    if (Object.keys(cloakPayload).length) {
-      payload.cloak = cloakPayload;
-    }
-  }
-  if (config.fingerprintProfile?.trim()) {
-    payload['fingerprint-profile'] = config.fingerprintProfile.trim();
-  }
-  return payload;
+const nonEmpty = <T>(items: T[] | undefined) => (items?.length ? items : undefined);
+const withoutUndefined = (payload: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(payload).filter(([, value]) => value !== undefined));
+
+const serializeCloak = (cloak: ProviderKeyConfig['cloak']) => {
+  const payload = withoutUndefined({
+    mode: cloak?.mode?.trim() || undefined,
+    'strict-mode': cloak?.strictMode,
+    'sensitive-words': nonEmpty(cloak?.sensitiveWords),
+    'cache-user-id': cloak?.cacheUserId || undefined,
+  });
+  return Object.keys(payload).length ? payload : undefined;
 };
 
 const serializeVertexModelAliases = (models?: ModelAlias[]) =>
-  Array.isArray(models)
-    ? models
-        .map((model) => {
-          const name = typeof model?.name === 'string' ? model.name.trim() : '';
-          const alias = typeof model?.alias === 'string' ? model.alias.trim() : '';
-          if (!name || !alias) return null;
-          return {
-            name,
-            alias,
-            ...serializeModelOptions(model, false, true),
-          };
-        })
-        .filter(Boolean)
-    : undefined;
+  models?.flatMap((model) => {
+    const name = typeof model?.name === 'string' ? model.name.trim() : '';
+    const alias = typeof model?.alias === 'string' ? model.alias.trim() : '';
+    return name && alias ? [{ name, alias, ...serializeModelOptions(model, false, true) }] : [];
+  });
 
-const serializeVertexKey = (config: ProviderKeyConfig) => {
-  const payload: Record<string, unknown> = {
+const serializeFamilyModels = (family: ProviderFamily, models?: ModelAlias[]) =>
+  family === 'vertex' ? serializeVertexModelAliases(models) : serializeModelAliases(models);
+
+const serializeKey = (family: ProviderFamily, config: KeyConfig) => {
+  const { websockets, cloak, fingerprintProfile, ...rest } = config as ProviderKeyConfig;
+  return withoutUndefined({
     'api-key': config.apiKey,
-    ...serializeRuntimePolicy(config, false),
-  };
-  if (config.disableCooling !== undefined) payload['disable-cooling'] = config.disableCooling;
-  if (config.priority !== undefined) payload.priority = config.priority;
-  if (config.weight !== undefined) payload.weight = config.weight;
-  if (config.prefix?.trim()) payload.prefix = config.prefix.trim();
-  if (config.baseUrl) payload['base-url'] = config.baseUrl;
-  if (config.proxyUrl) payload['proxy-url'] = config.proxyUrl;
-  const headers = serializeHeaders(config.headers);
-  if (headers) payload.headers = headers;
-  const models = serializeVertexModelAliases(config.models);
-  if (models && models.length) payload.models = models;
-  if (config.excludedModels && config.excludedModels.length) {
-    payload['excluded-models'] = config.excludedModels;
-  }
-  return payload;
+    ...serializeRuntimePolicy(config, family !== 'vertex'),
+    priority: config.priority,
+    weight: config.weight,
+    prefix: config.prefix?.trim() || undefined,
+    'base-url': config.baseUrl || undefined,
+    'proxy-url': config.proxyUrl || undefined,
+    'disable-cooling': config.disableCooling,
+    headers: serializeHeaders(config.headers),
+    models: nonEmpty(serializeFamilyModels(family, config.models)),
+    'excluded-models': nonEmpty(config.excludedModels),
+    ...(!['gemini', 'interactions', 'vertex'].includes(family) && {
+      websockets,
+      cloak: serializeCloak(cloak),
+      'fingerprint-profile': fingerprintProfile?.trim() || undefined,
+    }),
+    ...(family === 'codex' && {
+      'alpha-search': rest.alphaSearch,
+      'disable-codex-cloaking': rest.disableCodexCloaking,
+    }),
+    ...(family === 'claude' && { 'rebuild-mid-system-message': rest.rebuildMidSystemMessage }),
+  });
 };
 
-const serializeGeminiKey = (config: GeminiKeyConfig) => {
-  const payload: Record<string, unknown> = {
-    'api-key': config.apiKey,
-    ...serializeRuntimePolicy(config),
-  };
-  if (config.priority !== undefined) payload.priority = config.priority;
-  if (config.weight !== undefined) payload.weight = config.weight;
-  if (config.prefix?.trim()) payload.prefix = config.prefix.trim();
-  if (config.baseUrl) payload['base-url'] = config.baseUrl;
-  if (config.proxyUrl) payload['proxy-url'] = config.proxyUrl;
-  if (config.disableCooling !== undefined) payload['disable-cooling'] = config.disableCooling;
-  const headers = serializeHeaders(config.headers);
-  if (headers) payload.headers = headers;
-  const models = serializeModelAliases(config.models);
-  if (models && models.length) payload.models = models;
-  if (config.excludedModels && config.excludedModels.length) {
-    payload['excluded-models'] = config.excludedModels;
-  }
-  return payload;
-};
-
-const serializeOpenAIProvider = (provider: OpenAIProviderConfig) => {
-  const payload: Record<string, unknown> = {
+const serializeOpenAIProvider = (provider: OpenAIProviderConfig) =>
+  withoutUndefined({
     name: provider.name,
     'base-url': provider.baseUrl,
     ...serializeRuntimePolicy(provider),
-    keys: Array.isArray(provider.apiKeyEntries)
-      ? provider.apiKeyEntries.map((entry) => serializeApiKeyEntry(entry))
-      : [],
-  };
-  if (provider.prefix?.trim()) payload.prefix = provider.prefix.trim();
-  if (provider.disabled !== undefined) payload.disabled = provider.disabled;
-  if (provider.supportPromptCacheKey !== undefined)
-    payload['support-prompt-cache-key'] = provider.supportPromptCacheKey;
-  const headers = serializeHeaders(provider.headers);
-  if (headers) payload.headers = headers;
-  const models = serializeModelAliases(provider.models, true);
-  if (models && models.length) payload.models = models;
-  if (provider.priority !== undefined) payload.priority = provider.priority;
-  if (provider.testModel) payload['test-model'] = provider.testModel;
-  if (provider.disableCooling !== undefined) payload['disable-cooling'] = provider.disableCooling;
-  return payload;
-};
+    keys: (provider.apiKeyEntries ?? []).map(serializeApiKeyEntry),
+    prefix: provider.prefix?.trim() || undefined,
+    disabled: provider.disabled,
+    'support-prompt-cache-key': provider.supportPromptCacheKey,
+    headers: serializeHeaders(provider.headers),
+    models: nonEmpty(serializeModelAliases(provider.models, true)),
+    priority: provider.priority,
+    'test-model': provider.testModel || undefined,
+    'disable-cooling': provider.disableCooling,
+  });
 
 export type ProviderFamily =
   | 'gemini'
@@ -286,12 +223,6 @@ export const locateProviderGroup = (
   if (matches.length !== 1) throw conflict();
   return matches[0];
 };
-const keySerializer = (family: ProviderFamily) =>
-  family === 'vertex'
-    ? serializeVertexKey
-    : family === 'gemini' || family === 'interactions'
-      ? serializeGeminiKey
-      : (config: ProviderKeyConfig) => serializeProviderKey(config, family);
 const emptyOverride = (field: string): unknown => {
   if (['models', 'excluded-models', 'request-scoped-errors'].includes(field)) return [];
   if (field === 'request-retry') return -1;
@@ -408,9 +339,22 @@ const findKeySource = (
   if (matches.length !== 1 || !matches[0].source) throw conflict();
   return matches[0].source;
 };
+/** Finds a key again in the current config, or refuses when it changed or is ambiguous. */
+const locateKey = (groups: Record<string, unknown>[], source: ProviderSource) => {
+  const groupIndex = locateProviderGroup(groups, source);
+  const group = groups[groupIndex];
+  const originalKeys = source.group.keys;
+  if (source.keyIndex === undefined || !Array.isArray(originalKeys)) throw conflict();
+  const keys = [...(group.keys as Record<string, unknown>[])];
+  const matches = equal(group, source.group)
+    ? [source.keyIndex]
+    : keys.flatMap((key, i) => (equal(key, originalKeys[source.keyIndex!]) ? [i] : []));
+  if (matches.length !== 1) throw conflict();
+  return { groupIndex, group, keys, keyIndex: matches[0] };
+};
 const createKey = async (family: ProviderFamily, config: KeyConfig) => {
   const groups = await getGroups(family);
-  const payload = keySerializer(family)(config);
+  const payload = serializeKey(family, config);
   const baseUrl = payload['base-url'];
   delete payload['base-url'];
   const names = new Set(groups.map((g) => g.name));
@@ -429,23 +373,13 @@ const updateKey = async (
 ) => {
   const groups = await getGroups(family);
   const source = config.source ?? findKeySource(groups, apiKey, baseUrl);
-  const index = locateProviderGroup(groups, source);
-  const group = groups[index];
-  const keys = [...(group.keys as Record<string, unknown>[])];
-  const originalKeys = source.group.keys;
-  if (source.keyIndex === undefined || !Array.isArray(originalKeys)) throw conflict();
-  const matches = equal(group, source.group)
-    ? [source.keyIndex]
-    : keys.flatMap((key, i) => (equal(key, originalKeys[source.keyIndex!]) ? [i] : []));
-  if (matches.length !== 1) throw conflict();
-  const keyIndex = matches[0];
+  const { groupIndex: index, group, keys, keyIndex } = locateKey(groups, source);
   const original = (normalizeProviderGroups([group]) as KeyConfig[]).find(
     (c) => c.source?.keyIndex === keyIndex
   );
   if (!original) throw conflict();
-  const serialize = keySerializer(family);
-  const before = serialize(original);
-  const after = serialize(config);
+  const before = serializeKey(family, original);
+  const after = serializeKey(family, config);
   const nextGroup = { ...group };
   const baseUrlChanged = !equal(before['base-url'], after['base-url']);
   if (baseUrlChanged) {
@@ -465,7 +399,7 @@ const updateKey = async (
     after.models,
     original.models,
     config.models,
-    family === 'vertex' ? serializeVertexModelAliases : serializeModelAliases
+    (models) => serializeFamilyModels(family, models)
   );
   // Response metadata belongs to credentials, not arbitrary nested maps such as headers.
   delete keys[keyIndex]['auth-index'];
@@ -495,62 +429,19 @@ const deleteKey = async (
 ) => {
   const groups = await getGroups(family);
   const source = expected ?? findKeySource(groups, apiKey, baseUrl);
-  const index = locateProviderGroup(groups, source);
-  const originalKeys = source.group.keys;
-  if (source.keyIndex === undefined || !Array.isArray(originalKeys)) throw conflict();
-  const keys = groups[index].keys as unknown[];
-  const matches = equal(groups[index], source.group)
-    ? [source.keyIndex]
-    : keys.flatMap((key, i) => (equal(key, originalKeys[source.keyIndex!]) ? [i] : []));
-  if (matches.length !== 1) throw conflict();
-  groups[index] = { ...groups[index], keys: keys.filter((_, i) => i !== matches[0]) };
+  const { groupIndex, group, keys, keyIndex } = locateKey(groups, source);
+  groups[groupIndex] = { ...group, keys: keys.filter((_, i) => i !== keyIndex) };
   await putGroups(family, groups);
 };
-const serializeOpenAIGroup = serializeOpenAIProvider;
 const findOpenAISource = (groups: Record<string, unknown>[], source?: ProviderSource): number => {
   if (!source) throw conflict();
   return locateProviderGroup(groups, source);
 };
 
 export const providersApi = {
-  createGeminiKey: (config: GeminiKeyConfig) => createKey('gemini', config),
-  updateGeminiKey: (apiKey: string, baseUrl: string | undefined, config: GeminiKeyConfig) =>
-    updateKey('gemini', apiKey, baseUrl, config),
-  deleteGeminiKey: (apiKey: string, baseUrl?: string, source?: ProviderSource) =>
-    deleteKey('gemini', apiKey, baseUrl, source),
-  createInteractionsKey: (config: GeminiKeyConfig) => createKey('interactions', config),
-  updateInteractionsKey: (apiKey: string, baseUrl: string | undefined, config: GeminiKeyConfig) =>
-    updateKey('interactions', apiKey, baseUrl, config),
-  deleteInteractionsKey: (apiKey: string, baseUrl?: string, source?: ProviderSource) =>
-    deleteKey('interactions', apiKey, baseUrl, source),
-  createCodexConfig: (config: ProviderKeyConfig) => createKey('codex', config),
-  updateCodexConfig: (apiKey: string, baseUrl: string | undefined, config: ProviderKeyConfig) =>
-    updateKey('codex', apiKey, baseUrl, config),
-  deleteCodexConfig: (apiKey: string, baseUrl?: string, source?: ProviderSource) =>
-    deleteKey('codex', apiKey, baseUrl, source),
-  createMetaConfig: (config: ProviderKeyConfig) => createKey('meta', config),
-  updateMetaConfig: (apiKey: string, baseUrl: string | undefined, config: ProviderKeyConfig) =>
-    updateKey('meta', apiKey, baseUrl, config),
-  deleteMetaConfig: (apiKey: string, baseUrl?: string, source?: ProviderSource) =>
-    deleteKey('meta', apiKey, baseUrl, source),
-  createXAIConfig: (config: ProviderKeyConfig) => createKey('xai', config),
-  updateXAIConfig: (apiKey: string, baseUrl: string | undefined, config: ProviderKeyConfig) =>
-    updateKey('xai', apiKey, baseUrl, config),
-  deleteXAIConfig: (apiKey: string, baseUrl?: string, source?: ProviderSource) =>
-    deleteKey('xai', apiKey, baseUrl, source),
-  createClaudeConfig: (config: ProviderKeyConfig) => createKey('claude', config),
-  updateClaudeConfig: (apiKey: string, baseUrl: string | undefined, config: ProviderKeyConfig) =>
-    updateKey('claude', apiKey, baseUrl, config),
-  deleteClaudeConfig: (apiKey: string, baseUrl?: string, source?: ProviderSource) =>
-    deleteKey('claude', apiKey, baseUrl, source),
-  createVertexConfig: (config: ProviderKeyConfig) => createKey('vertex', config),
-  updateVertexConfig: (apiKey: string, baseUrl: string | undefined, config: ProviderKeyConfig) =>
-    updateKey('vertex', apiKey, baseUrl, config),
-  deleteVertexConfig: (apiKey: string, baseUrl?: string, source?: ProviderSource) =>
-    deleteKey('vertex', apiKey, baseUrl, source),
-  async getMetaConfigs() {
-    return normalizeProviderGroups(await getGroups('meta')) as ProviderKeyConfig[];
-  },
+  createKey,
+  updateKey,
+  deleteKey,
   async getVertexConfigs() {
     return normalizeProviderGroups(await getGroups('vertex')) as ProviderKeyConfig[];
   },
@@ -562,14 +453,14 @@ export const providersApi = {
   },
   async createOpenAIProvider(config: OpenAIProviderConfig) {
     const groups = await getGroups('openai-compatibility');
-    await putGroups('openai-compatibility', [...groups, serializeOpenAIGroup(config)]);
+    await putGroups('openai-compatibility', [...groups, serializeOpenAIProvider(config)]);
   },
-  async updateOpenAIProvider(_name: string, _index: number, config: OpenAIProviderConfig) {
+  async updateOpenAIProvider(config: OpenAIProviderConfig) {
     const groups = await getGroups('openai-compatibility');
     const index = findOpenAISource(groups, config.source);
     const original = (normalizeProviderGroups([groups[index]], true) as OpenAIProviderConfig[])[0];
-    const before = serializeOpenAIGroup(original);
-    const after = serializeOpenAIGroup(config);
+    const before = serializeOpenAIProvider(original);
+    const after = serializeOpenAIProvider(config);
     const next = applyProviderChanges(groups[index], before, after);
     applyPolicyIntent(next, groups[index], config, after);
     preserveModelMetadata(
@@ -605,13 +496,13 @@ export const providersApi = {
     groups[index] = next;
     await putGroups('openai-compatibility', groups);
   },
-  async updateOpenAIProviderDisabled(_index: number, disabled: boolean, source?: ProviderSource) {
+  async updateOpenAIProviderDisabled(disabled: boolean, source?: ProviderSource) {
     const groups = await getGroups('openai-compatibility');
     const index = findOpenAISource(groups, source);
     groups[index] = { ...groups[index], disabled };
     await putGroups('openai-compatibility', groups);
   },
-  async deleteOpenAIProvider(_index: number, source?: ProviderSource) {
+  async deleteOpenAIProvider(source?: ProviderSource) {
     const groups = await getGroups('openai-compatibility');
     const index = findOpenAISource(groups, source);
     await putGroups(

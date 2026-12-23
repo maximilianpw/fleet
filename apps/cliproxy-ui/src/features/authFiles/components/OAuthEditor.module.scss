@@ -13,9 +13,6 @@
 
 .topBar {
   @include mobile {
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    gap: $spacing-sm;
-
     button {
       white-space: nowrap;
     }
