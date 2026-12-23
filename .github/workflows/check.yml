@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: DeterminateSystems/determinate-nix-action@527f17dd63d2d60d3e5552934bc84b9a33a14d11 # v3
-      - run: nix build --no-link .#checks.x86_64-linux.cliproxy-quota-nixos .#checks.x86_64-linux.cliproxyapi-nixos
+      - run: nix build --no-link --print-build-logs .#checks.x86_64-linux.cliproxy-quota-nixos .#checks.x86_64-linux.cliproxyapi-nixos
 
   # Building fleet also runs its test suite. No Linux job can link or run the macOS program.
   nix-macos:
