@@ -1,6 +1,6 @@
 Package {
     name: "fleet_tunnel_runner"
-    version: "2.1.1"
+    version: "2.1.2"
     entry: "fleet_tunnel_runner.main"
     ffi: Ffi {}
     deps: [Dep { name: "fleet" }]

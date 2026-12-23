@@ -26,8 +26,8 @@ $ fleet status
 Current machine: laptop
 
 HOST               NETWORK    PATH                  FLEET     SESSIONS                     AGENTS
-laptop             self       -                     2.1.1     main*                        -
-workbox            online     direct                2.1.1     main,agents                  ▲ needs you 1, ✓ done 1
+laptop             self       -                     2.1.2     main*                        -
+workbox            online     direct                2.1.2     main,agents                  ▲ needs you 1, ✓ done 1
 homeserver         offline    seen 2026-10-01 08:30 -         offline                      ?
 
 HOST               SESSION        STATE         AGENT    AGE   DETAIL
@@ -69,7 +69,7 @@ tmux; the Nix package brings both.
 **Nix**, to try it:
 
 ```sh
-nix run github:maximilianpw/fleet/v2.1.1 -- --help
+nix run github:maximilianpw/fleet/v2.1.2 -- --help
 ```
 
 **Nix flake input**, with the Home Manager module that writes the config for
@@ -77,7 +77,7 @@ you:
 
 ```nix
 {
-  inputs.fleet.url = "github:maximilianpw/fleet/v2.1.1";
+  inputs.fleet.url = "github:maximilianpw/fleet/v2.1.2";
 
   # in a Home Manager configuration:
   imports = [inputs.fleet.homeManagerModules.default];
