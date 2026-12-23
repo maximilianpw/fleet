@@ -1,0 +1,112 @@
+/// Start here. Reads the command line, loads the configuration when a command needs it, runs the
+/// command, and turns the one `Error` that can come back into a message and an exit code.
+namespace fleet
+
+pub fn main() -> u8 { provide { Live } { fleet_main(std.os.args()) } }
+
+pub bundle Live = {
+    Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys, std.sys.SystemEnv,
+    std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Signals.Live, std.tasks.PoolTasks, std.os.Libc,
+}
+
+pub fn fleet_main(argv: Vec<str>) -> u8
+    needs { Exec, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Signals, std.tasks.Tasks, std.os.Libc } {
+    // A closed stdout must come back as a write error with a message, not as a silent death.
+    std.sys.Process.ignore_sigpipe()
+    let asked = try { cli.Command.decode<Cli>(cli.matches(command_spec(), mark_passthrough(argv))?, cli.ROOT_CMD)? } catch {
+        usage => {
+            let code = cli.report(usage)
+            return if code == 2 && invokes_hook(argv) { 1 } else { code }
+        },
+    }
+    try { run(asked)?; 0 } catch {
+        e => {
+            if !e.message().is_empty() { std.sys.Stdio.eprintln("$e") }
+            e.exit_code()
+        },
+    }
+}
+
+pub fn command_spec() -> cli.Spec {
+    cli.with_after_help(cli.with_version(cli.describe<Cli>("fleet"), "fleet $VERSION"), USAGE)
+}
+
+priv fn run(asked: Cli)
+    needs { Exec, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.os.Libc }
+    fails { Error } {
+    match asked.command {
+        .Completions(shell) => return write_stdout(cli.complete(command_spec(), match shell { .Bash => cli.Shell.Bash, .Zsh => .Zsh, .Fish => .Fish }))?,
+        .Hook(args) => return report_from_hook(args)?,
+        .Agents { local: true, repo_activity: true, .. } => return write_stdout(pretty(repo_activity()))?,
+        .Agents { local: true, json, .. } => return print_local_agents(json)?,
+        .Computer(_) => if std.sys.Env.var("FLEET_UNATTENDED") == Option.Some("1") {
+            fail .Failed("fleet: desktop access is disabled for unattended work")
+        },
+        .Job { command, json } => return run_job(command, json)?,
+        .JobWorker => return run_worker()?,
+        .Inbox { watch, json } => return run_inbox(watch, json)?,
+        .Workflow { command, file, json } => return run_workflow(command, file, json)?,
+        .Handoff { goal, constraint, next, json } => return print_handoff(goal, constraint, next, json)?,
+        .Forward(args) => return run_forward(asked.config, args)?,
+        _ => (),
+    }
+    let c = load_config(asked.config)?
+    match asked.command {
+        .Hosts | .List { json: false } => write_stdout(render_list(c))?,
+        .List { json: true } => write_stdout(render_list_json(c))?,
+        .Status { pick, json } => {
+            let seen = take_snapshots(c, pick.hosts, pick.filter)?
+            write_stdout(if json { status_json(c.current_host, seen) } else { render_status(c.current_host, seen, now_secs()) })?
+        },
+        .Agents { hosts, filter, json, .. } => {
+            let seen = take_snapshots(c, hosts, filter)?
+            write_stdout(if json { agents_json(seen) } else { render_agents(seen, now_secs()) })?
+        },
+        .Repos(command) => run_repos(c, command)?,
+        .Pick { filter, all } => {
+            let hosts = pick_hosts(c, filter)?
+            write_stdout(if all { "${std.text.join(hosts, "\n")}\n" } else { "${hosts[0]}\n" })?
+        },
+        .Ssh { host, args } => {
+            let want = parse_attachment(args)?
+            let planned = plan_ssh(c, host, want)?
+            if !want.forwards.is_empty() { ensure_ports_free([f.local for f in want.forwards], list_processes()?)? }
+            fail replace_with(planned)
+        },
+        .Shell { host, ssh_args } => fail replace_with(plan_shell(c, host, ssh_args, std.sys.Env.var_non_empty("SHELL") ?? "sh")?),
+        .Run { host, command } => fail replace_with(plan_run(c, host, command)?),
+        .Copy { recursive, source, destination } => fail replace_with(plan_copy(c, source, destination, recursive)?),
+        .T3 { host, local_port } => {
+            let port: Option<Port> = match local_port { .Some(raw) => .Some(Port.parse(raw)?), .None => .None }
+            let (planned, local) = plan_t3(c, host, port)?
+            ensure_ports_free([local], list_processes()?)?
+            fail replace_with(planned)
+        },
+        .Computer(host) => fail replace_with(plan_computer(c, host)?),
+        .Tunnel(command) => write_stdout(match command {
+            .Default => tunnel_status(c, false)?,
+            .Status(json) => tunnel_status(c, json)?,
+            .Pause(port) => pause_tunnel(c, Port.parse(port)?)?,
+            .Resume(port) => resume_tunnel(c, Port.parse(port)?)?,
+        })?,
+        .Ports { host, json } => {
+            let (name, ports) = list_ports(c, host)?
+            write_stdout(if json { pretty(ports) } else { render_ports(name, ports) })?
+        },
+        .Doctor { host, filter, json } => {
+            let hosts: Vec<str> = if host is .Some(name) {
+                validate_target(name)?
+                [name.clone()]
+            } else {
+                pick_hosts(c, filter)?
+            }
+            let found = run_doctor(c, hosts)?
+            write_stdout(render_doctor(found, host.is_some(), json))?
+            doctor_verdict(found)?
+        },
+        .Move { host, session, target, keep, force } => run_move(c, MoveRequest {
+            host: host.clone(), session: session.clone(), target: target.clone(), keep, force,
+        })?,
+        _ => (),
+    }
+}

@@ -1,0 +1,96 @@
+/// One directory per job under `$XDG_STATE_HOME/fleet/jobs`:
+/// 
+///   owner         locked by the job's worker for as long as the worker lives
+///   status.json   replaced whole at each change
+///   N.log         512 KiB of output each, the last two kept
+///   stop          created to ask the worker to stop
+///   seen          created by whoever collects the result
+/// 
+/// A worker is alive when `owner` is locked. Stored PIDs are never signalled or even stored,
+/// because a PID may belong to something else by the time it is read.
+namespace fleet
+
+@derive(std.Json)
+pub struct Launch { pub name: str, pub steps: Vec<Vec<str>> }
+
+pub fn jobs_root() -> str needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(dir) && dir.starts_with("/") { return std.path.join(dir, "fleet/jobs") }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) && home.starts_with("/") { return std.path.join(home, ".local/state/fleet/jobs") }
+    fail .Failed("fleet: set HOME or XDG_STATE_HOME to an absolute path")
+}
+
+priv fn job_dir(root: str, id: str) -> str fails { Error } {
+    if id.is_empty() || id.find_byte_from(0, { b => !std.text.is_ascii_hexdigit(b) && b != '-' }).is_some() {
+        fail .Failed("fleet: invalid job ID")
+    }
+    std.path.join(root, id)
+}
+
+pub fn save_job(dir: str, job: Job) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(std.path.join(dir, "status.json"), std.json.encode(job))?
+}
+
+priv fn load_job(dir: str, id: str) -> Job needs { std.sys.Fs } fails { Error } {
+    let text = try { std.sys.Fs.read_text(std.path.join(dir, "status.json"))? } catch {
+        std.sys.IoError { kind, .. } => fail .Failed("fleet: cannot read job $id: ${kind.message()}"),
+        _ => fail .Failed("fleet: cannot read job $id: it is not UTF-8"),
+    }
+    let job = try { std.json.decode<Job>(text)? } catch { bad => fail .Failed("fleet: cannot read job $id: ${bad.format()}") }
+    if job.id != id { fail .Failed("fleet: inconsistent job identity") }
+    job
+}
+
+pub fn read_job_at(root: str, id: str) -> Job needs { std.sys.Fs } fails { Error } {
+    let dir = job_dir(root, id)?
+    let job = load_job(dir, id)?
+    if job.is_running() && !worker_alive(dir)? {
+        // The worker may have finished between the read and the lock test.
+        job = load_job(dir, id)?
+        if job.is_running() { job.enter(.Interrupted) }
+    }
+    job.seen = try { std.sys.Fs.exists(std.path.join(dir, "seen"))? } catch { e => fail io_failed("cannot read job $id", e) }
+    job
+}
+
+/// Shared, so two readers cannot take each other for the worker.
+priv fn worker_alive(dir: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.with_lock(std.path.join(dir, "owner"), .SharedNonBlocking, { => false })? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => true,
+        e => fail io_failed("cannot read job state", e),
+    }
+}
+
+pub fn list_jobs(root: str) -> Vec<Job> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let entries = try { std.sys.Fs.list(root)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        e => fail io_failed("cannot list jobs", e),
+    }
+    let jobs: Vec<Job> = []
+    for entry in entries {
+        if !(entry.kind is .Dir) { continue }
+        let status = std.path.join(std.path.join(root, entry.name), "status.json")
+        if !((try std.sys.Fs.exists(status)).ok() ?? false) { continue }
+        match (try read_job_at(root, entry.name)) {
+            .Ok(job) => jobs.push(job),
+            .Err(e) => std.sys.Stdio.eprintln("fleet: skipping unreadable job ${printable(entry.name)} (${printable(after_prefix(e.message(), "fleet: "))})"),
+        }
+    }
+    jobs.sort_by({ a, b => b.started_ms.cmp(a.started_ms) })
+    jobs
+}
+
+pub fn acknowledge_job(root: str, job: Job) -> bool needs { std.sys.Fs } fails { Error } {
+    if job.is_running() { return false }
+    create_marker(std.path.join(job_dir(root, job.id)?, "seen"))?
+}
+
+priv fn create_marker(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => false,
+        e => fail io_failed("cannot update job state", e),
+    }
+}

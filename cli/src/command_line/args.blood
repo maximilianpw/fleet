@@ -1,0 +1,296 @@
+/// Every command and flag. The `///` lines on them are the text of `--help`.
+namespace fleet
+
+@derive(cli.Command)
+@cli.Command(name: "fleet", about: "SSH, tmux, and localhost forwards for a Fleet of machines")
+pub struct Cli {
+    @cli.Command(value_name: "PATH", help: "Read this TOML file instead of FLEET_CONFIG or the XDG/HOME default", complete: "file")
+    config: Option<str>
+    command: Command
+}
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(root: true)
+    Hosts
+    @cli.Command(help: "Print the host table. This is also the default when no command is given")
+    List {
+        @cli.Command(help: "Print hosts as JSON")
+        json: bool
+    }
+    @cli.Command(help: "Show each host's Tailscale presence, tmux sessions, and agent states.\n\nQueries hosts concurrently over reused SSH connections. Hosts that Tailscale reports offline are not contacted.")
+    Status { pick: HostArgs, json: bool }
+    @cli.Command(help: "Inspect Git checkouts, compare commits, diagnose origins or preview a local repair")
+    Repos { command: ReposCommand }
+    @cli.Command(help: "List agents that reported through `fleet hook`, on every host")
+    Agents {
+        @cli.Command(positional: true, help: "Canonical names or aliases. Default: every host")
+        hosts: Vec<str>
+        @cli.Command(long: "where", value_name: "EXPR", help: "Filter hosts, as in `fleet status`")
+        filter: Option<str>
+        @cli.Command(hidden: true, require: "local")
+        repo_activity: bool
+        @cli.Command(conflicts: "hosts filter", help: "Only this machine's records. Does not read Fleet configuration")
+        local: bool
+        json: bool
+    }
+    @cli.Command(help: "Print the first host matching --where, for use as `fleet run \"$(fleet pick ...)\" ...`")
+    Pick {
+        @cli.Command(long: "where", value_name: "EXPR", help: "Filter hosts, as in `fleet status`")
+        filter: Option<str>
+        @cli.Command(help: "Print every matching host, one per line")
+        all: bool
+    }
+    @cli.Command(help: "Attach to a tmux session over SSH, or local tmux on the current host")
+    Ssh {
+        @cli.Command(positional: true)
+        host: str
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "[SESSION] [--forward PORT|LOCAL_PORT:REMOTE_PORT]...")
+        args: Vec<str>
+    }
+    @cli.Command(help: "Open a login shell. Trailing arguments after HOST are passed to ssh")
+    Shell {
+        @cli.Command(positional: true)
+        host: str
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true)
+        ssh_args: Vec<str>
+    }
+    @cli.Command(help: "Run a command. Local argv is preserved; remote argv is joined by OpenSSH")
+    Run {
+        @cli.Command(positional: true)
+        host: str
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true)
+        command: Vec<str>
+    }
+    @cli.Command(help: "Copy a file, or a directory with -r, between this machine and a declared remote Fleet host.\n\nA bare destination host copies into the remote user's home directory. Use HOST:PATH to choose a remote path. Exactly one endpoint must be local; remote-to-remote copies are not supported.\n\nExamples:\n  fleet copy report.md workbox\n  fleet copy report.md workbox:/tmp/report.md\n  fleet copy workbox:/tmp/report.md .\n  fleet copy -r workbox:/tmp/build .")
+    Copy {
+        @cli.Command(short: "r", help: "Copy directories recursively (`scp -r`)")
+        recursive: bool
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "Local path, or HOST:PATH when pulling from a declared Fleet host", complete: "file")
+        source: str
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "Local path, HOST:PATH, or a bare declared host for its home directory", complete: "file")
+        destination: str
+    }
+    @cli.Command(help: "Ad-hoc SSH local forwards, plus list/stop of observed forward processes")
+    Forward {
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "HOST LOCAL_PORT REMOTE_PORT [REMOTE_HOST], or list [--json] [PORT], or stop PID...")
+        args: Vec<str>
+    }
+    @cli.Command(help: "Forward a host's declared T3 Code port to the local loopback")
+    T3 {
+        @cli.Command(positional: true)
+        host: str
+        @cli.Command(positional: true)
+        local_port: Option<str>
+    }
+    @cli.Command(help: "Run Cua Driver's stdio MCP server on a GUI host, for an MCP client to launch.\n\nExample:\n  claude mcp add studio-computer -- fleet computer studio")
+    Computer {
+        @cli.Command(positional: true)
+        host: str
+    }
+    @cli.Command(help: "Show, pause, or resume supervised localhost tunnels")
+    Tunnel { command: TunnelCommand }
+    @cli.Command(help: "List TCP ports listening on a host, ready for `fleet forward`")
+    Ports {
+        @cli.Command(positional: true)
+        host: str
+        json: bool
+    }
+    @cli.Command(help: "Check SSH reachability, tunnel health, and remote tmux/fleet.\n\nWithout HOST, checks every host (or those matching --where) concurrently.")
+    Doctor {
+        @cli.Command(positional: true)
+        host: Option<str>
+        @cli.Command(long: "where", value_name: "EXPR", conflicts: "host", help: "Filter hosts, as in `fleet status`")
+        filter: Option<str>
+        json: bool
+    }
+    @cli.Command(help: "Move an idle agent session to another host, resuming its conversation.\n\nThe agent must have reported through `fleet hook`, be done or idle, and its checkout must be committed and pushed. TARGET gets the same home-relative checkout (cloned if missing, fast-forward only) and a detached tmux session running the agent's resume command. The source session ends only after the target session is running.")
+    Move {
+        @cli.Command(positional: true)
+        host: str
+        @cli.Command(positional: true)
+        session: str
+        @cli.Command(positional: true)
+        target: str
+        @cli.Command(help: "Leave the source session running")
+        keep: bool
+        @cli.Command(help: "Move even if the agent is running or waiting for input")
+        force: bool
+    }
+    @cli.Command(help: "Report agent state from an agent hook. Exits 1 on error, never 2")
+    Hook {
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true)
+        args: Vec<str>
+    }
+    @cli.Command(alias: "jobs", help: "Start and inspect local, non-interactive background jobs")
+    Job { command: JobCommand, json: bool }
+    @cli.Command(help: "Show local jobs, Fleet hooks and the current Herdr session by urgency")
+    Inbox {
+        @cli.Command(conflicts: "json", help: "Interactive view. Use arrows, Enter, a to acknowledge a job, and q to quit")
+        watch: bool
+        json: bool
+    }
+    @cli.Command(help: "List or explicitly run local steps from a trusted TOML file")
+    Workflow {
+        command: WorkflowCommand
+        @cli.Command(value_name: "PATH", default: "fleet-workflows.toml", complete: "file")
+        file: str
+        json: bool
+    }
+    @cli.Command(help: "Print an editable local handoff with checkout and job evidence")
+    Handoff { goal: Option<str>, constraint: Vec<str>, next: Option<str>, json: bool }
+    @cli.Command(hidden: true)
+    JobWorker
+    @cli.Command(help: "Configuration helpers")
+    Config { command: ConfigCommand }
+    @cli.Command(help: "Print shell completions to stdout. Does not read configuration")
+    Completions {
+        @cli.Command(positional: true)
+        shell: Shell
+    }
+}
+
+@derive(cli.Command)
+pub struct HostArgs {
+    @cli.Command(positional: true, help: "Canonical names or aliases. Default: every host")
+    hosts: Vec<str>
+    @cli.Command(long: "where", value_name: "EXPR", help: "Filter hosts, e.g. `os=linux,long_running_agents,!local,online`")
+    filter: Option<str>
+}
+
+@derive(cli.Value, Copy, Eq)
+pub enum Shell { Bash, Zsh, Fish }
+
+@derive(cli.Command)
+pub enum ReposCommand {
+    @cli.Command(root: true)
+    Default { args: RepoStatusArgs }
+    @cli.Command(help: "Show branch, cached divergence and worktree changes (default)")
+    Status { args: RepoStatusArgs }
+    @cli.Command(help: "Group checkouts by origin and compare HEAD commits, without fetching")
+    Compare { args: RepoStatusArgs }
+    @cli.Command(help: "Show checkout risks, local branches, operations and reported agent activity")
+    Inspect { args: ProjectArgs }
+    @cli.Command(help: "Count worktree changes. File names stay on the host unless --files is set")
+    Diff {
+        args: ProjectArgs
+        @cli.Command(help: "Include bounded file names and possible cross-checkout overlap")
+        files: bool
+    }
+    @cli.Command(help: "Diagnose cached upstream and origin problems. No Git network access by default")
+    Doctor {
+        args: RepoStatusArgs
+        @cli.Command(require: "checkout", help: "Run a noninteractive ls-remote on one trusted host's exact checkout")
+        verify_remotes: bool
+        @cli.Command(value_name: "PATH", help: "Inspect this exact checkout on one explicit host. No child discovery")
+        checkout: Option<str>
+    }
+    @cli.Command(help: "Preview an origin URL change in one local checkout. Never changes a server")
+    Fix {
+        @cli.Command(positional: true, help: "Absolute or ~/ path of one trusted, standalone local checkout", complete: "dir")
+        checkout: str
+        @cli.Command(value_name: "URL", help: "Expected current origin URL, without credentials")
+        from: str
+        @cli.Command(value_name: "URL", help: "Replacement HTTPS or SSH URL, without credentials")
+        to: str
+        @cli.Command(help: "Apply only if the checkout still has the expected origin")
+        apply: bool
+        json: bool
+    }
+}
+
+@derive(cli.Command)
+pub struct RepoStatusArgs {
+    @cli.Command(help: "Include clean checkouts matching their cached upstream in human status")
+    all: bool
+    pick: HostArgs
+    @cli.Command(long: "root", value_name: "PATH", help: "Replace repo_roots on each host. Check this path and immediate children.\nRepeat for multiple roots. Quote '~/src' to use each host's home")
+    roots: Vec<str>
+    json: bool
+}
+
+@derive(cli.Command)
+pub struct ProjectArgs {
+    @cli.Command(positional: true, help: "Normalized origin (host/owner/repo) or unambiguous repository name")
+    name: str
+    @cli.Command(long: "host", value_name: "HOST", help: "Limit discovery to these inventory hosts or aliases. Repeatable")
+    hosts: Vec<str>
+    @cli.Command(long: "where", value_name: "EXPR", help: "Filter hosts, as in `fleet status`")
+    filter: Option<str>
+    @cli.Command(long: "root", value_name: "PATH", help: "Replace configured roots on the selected hosts. Repeatable")
+    roots: Vec<str>
+    json: bool
+}
+
+@derive(cli.Command)
+pub enum TunnelCommand {
+    @cli.Command(root: true)
+    Default
+    @cli.Command(alias: "ls", help: "Show every managed tunnel")
+    Status { json: bool }
+    @cli.Command(help: "Stop a tunnel and keep it stopped across logins")
+    Pause {
+        @cli.Command(positional: true)
+        port: str
+    }
+    @cli.Command(help: "Start a paused tunnel")
+    Resume {
+        @cli.Command(positional: true)
+        port: str
+    }
+}
+
+@derive(cli.Command)
+pub enum ConfigCommand {
+    @cli.Command(help: "Parse and validate configuration. Exit 0 if valid, 2 if invalid")
+    Validate
+}
+
+@derive(cli.Command)
+pub enum JobCommand {
+    @cli.Command(root: true)
+    Default
+    @cli.Command(help: "Start a command in this directory. Use -- before the executable")
+    Start {
+        name: Option<str>
+        @cli.Command(positional: true)
+        argv: Vec<cli.RawOperand>
+    }
+    @cli.Command(alias: "ls", help: "List every job, newest first")
+    List
+    @cli.Command(help: "Show one job")
+    Show {
+        @cli.Command(positional: true)
+        id: str
+    }
+    @cli.Command(help: "Show the retained output, including stderr")
+    Logs {
+        @cli.Command(positional: true)
+        id: str
+        @cli.Command(short: "f", help: "Keep printing until the job ends")
+        follow: bool
+    }
+    @cli.Command(help: "Wait for completion. Returns the command's exit status")
+    Wait {
+        @cli.Command(positional: true)
+        id: str
+    }
+    @cli.Command(help: "Ask the owning worker to terminate its process group")
+    Stop {
+        @cli.Command(positional: true)
+        id: str
+    }
+    @cli.Command(help: "Claim unread results once, even with multiple concurrent readers")
+    Collect
+}
+
+@derive(cli.Command)
+pub enum WorkflowCommand {
+    @cli.Command(help: "Show workflow names and step counts without running commands")
+    List
+    @cli.Command(help: "Run in the current directory. Stops at the first failing step")
+    Run {
+        @cli.Command(positional: true)
+        name: str
+    }
+}

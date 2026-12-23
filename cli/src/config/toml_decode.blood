@@ -1,0 +1,62 @@
+/// Decodes TOML and names a wrong field by its full key, `hosts.workbox.role`.
+namespace fleet
+
+pub fn decode_toml<T: std.Json>(text: str) -> T fails { Error } {
+    let json = std.bytes.Bytes.new()
+    try { toml.json_into(text, mut json)? } catch {
+        toml.Error { line, col, msg, .. } => fail .Invalid("line $line, column $col: $msg"),
+    }
+    try { std.json.decode_bytes<T>(json.view_of())? } catch {
+        bad => fail .Invalid(explain_field(json.view_of(), bad)),
+    }
+}
+
+/// Names the field as the TOML does, `hosts.workbox.role`. The decoder reports a byte in the JSON
+/// the TOML became, which nobody can look at.
+priv fn explain_field(json: [u8], bad: std.json.Bad) -> str {
+    let path = keys_before(json, bad.at)
+    let field = bad.path() ?? ""
+    let unknown = bad.expected == "a known field"
+    if unknown { let _ = try path.pop() }
+    if unknown || bad.found is .Missing { path.push(field) }
+    let at = std.text.join(path, ".")
+    if unknown { return "$at: unknown field" }
+    let found = match bad.found {
+        .Missing => return "$at: missing",
+        .Str => "text",
+        .Number => "a number",
+        .True | .False => "true or false",
+        .Open => "a table",
+        .OpenList => "a list",
+        _ => "something else",
+    }
+    let expected = match bad.expected {
+        "str" => "text",
+        "bool" => "true or false",
+        "u8" | "u16" | "u32" | "u64" | "i64" => "a whole number",
+        other => other,
+    }
+    if expected == found { "$at: not one of the allowed values" } else { "$at: expected $expected, found $found" }
+}
+
+priv fn keys_before(json: [u8], at: u64) -> Vec<str> {
+    let path: Vec<str> = []
+    let i: u64 = 0
+    while i < at && i < json.len {
+        let b = json[i]
+        i += 1
+        if b == '{' || b == '[' { path.push("") }
+        if b == '}' || b == ']' { let _ = try path.pop() }
+        if b != '"' { continue }
+        let start = i
+        while i < json.len && json[i] != '"' { i += if json[i] == '\\' { 2 } else { 1 } }
+        let end = i
+        i += 1
+        if i < json.len && json[i] == ':' && !path.is_empty() {
+            let _ = try path.pop()
+            path.push(std.text.from_utf8_lossy(json[start..end]))
+        }
+    }
+    path.retain { key => !key.is_empty() }
+    path
+}

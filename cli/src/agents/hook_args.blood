@@ -1,0 +1,77 @@
+/// The arguments of `fleet hook`.
+namespace fleet
+
+pub const HOOK_USAGE: str = r#"usage:
+  fleet hook set --state running|needs-input|done|idle [--agent NAME]
+                 [--task TEXT] [--request TEXT] [--message TEXT]
+                 [--session-id ID] [--transcript PATH] [--resume-command CMD]
+                 [--cwd DIR] [--from-hook-json]
+  fleet hook clear [--agent NAME] [--session-id ID] [--from-hook-json]
+
+--from-hook-json reads session_id, transcript_path, cwd, prompt, message,
+tool_name, and last_assistant_message from a Claude Code or Codex hook payload
+on stdin. Explicit flags win over payload fields."#
+
+@derive(Eq)
+pub struct Hook { pub verb: HookVerb, pub report: Report, pub from_json: bool }
+
+@derive(Eq)
+pub enum HookVerb { Set { state: AgentState }, Clear }
+
+@derive(Eq)
+pub struct Report {
+    pub agent: Option<str> = .None
+    pub task: Option<str> = .None
+    pub request: Option<str> = .None
+    pub message: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub transcript: Option<str> = .None
+    pub resume_command: Option<str> = .None
+    pub cwd: Option<str> = .None
+}
+
+pub fn parse_hook(args: Vec<str>) -> Hook fails { Error } {
+    if args.is_empty() { fail .Failed(HOOK_USAGE) }
+    let state: Option<AgentState> = .None
+    let report = Report {}
+    let from_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let flag: view str = args[i]
+        i += 1
+        if flag == "--from-hook-json" { from_json = true; continue }
+        if flag == "-h" || flag == "--help" { fail .Failed(HOOK_USAGE) }
+        let value = args.get_cloned(i) ?? fail bad_hook("$flag requires a value")
+        i += 1
+        match flag {
+            "--state" => state = .Some(parse_state(value)?),
+            "--agent" => report.agent = .Some(value),
+            "--task" => report.task = .Some(value),
+            "--request" => report.request = .Some(value),
+            "--message" => report.message = .Some(value),
+            "--session-id" => report.session_id = .Some(value),
+            "--transcript" => report.transcript = .Some(value),
+            "--resume-command" => report.resume_command = .Some(value),
+            "--cwd" => report.cwd = .Some(value),
+            _ => fail bad_hook("unknown option '$flag'"),
+        }
+    }
+    let verb: HookVerb = match args[0] {
+        "set" => .Set(state ?? fail bad_hook("set requires --state")),
+        "clear" => .Clear,
+        _ => fail .Failed(HOOK_USAGE),
+    }
+    Hook { verb, report, from_json }
+}
+
+priv fn parse_state(raw: str) -> AgentState fails { Error } {
+    match raw {
+        "running" | "working" => .Running,
+        "needs-input" | "needs_input" | "waiting" => .NeedsInput,
+        "done" => .Done,
+        "idle" => .Idle,
+        _ => fail bad_hook("unknown state '$raw'"),
+    }
+}
+
+priv fn bad_hook(detail: str) -> Error { .Failed("fleet hook: $detail") }

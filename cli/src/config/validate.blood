@@ -1,0 +1,88 @@
+/// The rules a configuration must meet before anything runs.
+namespace fleet
+
+priv fn validate_config(c: Config) fails { Error } {
+    if c.host(c.current_host).is_none() {
+        fail .Invalid("fleet: current_host ${c.current_host} is not a declared host")
+    }
+    for alias in c.repo_aliases.keys_view() {
+        let canonical = c.repo_aliases.get_view(alias) ?? ""
+        if !is_repo_identity(alias) || !is_repo_identity(canonical) || c.repo_aliases.contains(canonical) {
+            fail .Invalid("fleet: repo_aliases must map normalized host/path identities directly to a canonical identity (no chains or cycles)")
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for h in c.hosts { validate_host(c, h, mut seen)? }
+
+    let ports: Set<u16> = Set.new()
+    for m in c.mappings {
+        if !ports.insert(m.local_port.number()) {
+            fail .Invalid("fleet: duplicate managed local port ${m.local_port}")
+        }
+        if !made_of(m.remote_host, "._-") { fail .Invalid("fleet: invalid remote tunnel host: ${m.remote_host}") }
+        if !made_of(m.label, "._-") || !std.text.is_ascii_alnum(m.label.byte(0)) {
+            fail .Invalid("fleet: invalid tunnel label: ${m.label}")
+        }
+        let target = c.resolve(m.host) ?? fail Error.Invalid("fleet: tunnel mapping host ${m.host} is not a declared remote host or alias")
+        if target.is_local { fail .Invalid("fleet: tunnel mapping host ${m.host} must not be the current host") }
+    }
+}
+
+priv fn validate_host(c: Config, h: Host, mut seen: Set<str>) fails { Error } {
+    validate_target(h.name)?
+    validate_target(h.ssh_target)?
+    validate_repo_roots(h.repo_roots)?
+    if has_control(h.display_target) {
+        fail .Invalid("fleet: SSH target contains control or whitespace characters: ${h.display_target}")
+    }
+    validate_target(h.forward_target)?
+    if h.tmux_target is .Some(t) { validate_target(t)? }
+    if h.tailscale_name is .Some(t) { validate_target(t)? }
+    if !is_safe_tmux_command(h.tmux_command) { fail .Invalid("fleet: invalid tmux_command for host '${h.name}'") }
+    if !is_safe_session(h.tmux_session) { fail .Invalid("fleet: invalid tmux_session for host '${h.name}'") }
+    for alias in h.aliases {
+        validate_target(alias)?
+        if c.host(alias).is_some() { fail .Invalid("fleet: host alias '$alias' collides with a canonical host name") }
+        if !seen.insert(alias.clone()) { fail .Invalid("fleet: duplicate host alias '$alias'") }
+    }
+    for key in h.alias_targets.keys_view() {
+        if !h.aliases.contains(key) {
+            fail .Invalid("fleet: alias_targets key '$key' is not declared in aliases for host '${h.name}'")
+        }
+    }
+    for t in h.alias_targets.values_view() {
+        if t.ssh_target is .Some(v) { validate_target(v)? }
+        if t.tmux_target is .Some(v) { validate_target(v)? }
+        if t.forward_target is .Some(v) { validate_target(v)? }
+    }
+}
+
+pub fn validate_target(target: str) fails { Error } {
+    if target.is_empty() { fail .Invalid("fleet: SSH target is empty") }
+    if target.starts_with("-") { fail .Invalid("fleet: SSH target must not start with '-': $target") }
+    if has_control_or_space(target) {
+        fail .Invalid("fleet: SSH target contains control or whitespace characters: ${printable(target)}")
+    }
+}
+
+/// A path sent to another machine's shell: absolute or `~/`, with no component that could climb.
+pub fn validate_repo_roots(roots: Vec<str>) fails { Error } {
+    let total: u64 = 0
+    for root in roots {
+        total += root.len()
+        let rest = std.text.strip_prefix(root, "~/") ?? std.text.strip_prefix(root, "/") ?? ""
+        let path = std.text.strip_suffix(rest, "/") ?? rest
+        let bad = path.contains("\\") || has_control(path)
+        for part in path.split("/") { bad = bad || part == "" || part == "." || part == ".." }
+        if bad { fail invalid_repo_roots() }
+    }
+    if roots.len() > 16 || total > 8192 { fail invalid_repo_roots() }
+}
+
+priv fn invalid_repo_roots() -> Error {
+    .Invalid("fleet: invalid repo_roots or --root: use up to 16 absolute or ~/ paths (no empty, . or .. components, backslashes or control characters; 8192 bytes total)")
+}
+
+pub fn is_safe_session(name: str) -> bool { made_of(name, "_.-") }
+
+pub fn is_safe_tmux_command(command: str) -> bool { made_of(command, "_./-") && !command.starts_with("-") }

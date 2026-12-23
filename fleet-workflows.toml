@@ -1,10 +1,9 @@
 # Run from the repository root with "fleet workflow run <name>".
 # Each array is one command and its literal arguments. Stop at the first failure.
 [workflows]
-rust = [
-  ["nix", "develop", "-c", "cargo", "fmt", "--all", "--check"],
-  ["nix", "develop", "-c", "cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"],
-  ["nix", "develop", "-c", "env", "RUSTFLAGS=-D warnings", "FLEET_REQUIRE_FISH=1", "FLEET_REQUIRE_GIT=1", "cargo", "test", "--locked", "--all-targets"],
+cli = [
+  ["nix", "develop", "-c", "blood", "check"],
+  ["nix", "build", "path:.#fleet", "path:.#checks.x86_64-linux.fleet", "path:.#checks.x86_64-linux.home-manager", "--no-link"],
 ]
 ui = [
   ["nix", "build", "path:.#cliproxy-ui", "path:.#checks.x86_64-linux.cliproxy-ui", "--no-link"],

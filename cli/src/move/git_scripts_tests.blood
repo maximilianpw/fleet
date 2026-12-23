@@ -1,0 +1,147 @@
+/// The scripts Fleet sends to other machines, run here against real git in a scratch directory.
+namespace fleet
+
+/// `origin.git`, and `home/src/app` on branch `topic`, which tracks `feature/x` there.
+const SEED: str = r#"
+    mkdir -p home/src target-home/src plain
+    git init -q --bare -b main origin.git
+    git clone -q origin.git home/src/app 2>/dev/null
+    cd home/src/app
+    git checkout -q -b main; echo base >base; git add base; git commit -q -m base; git push -q origin main
+    git checkout -q -b topic; echo first >first; git add first; git commit -q -m first; git push -q -u origin topic:feature/x
+    "#
+
+fn sh(dir: str, script: str) -> Reply needs { Exec } fails { std.sys.IoError } {
+    Exec.run(Call {
+        argv: ["sh", "-c", "cd '$dir' || exit 99\n$script"], group: true
+        env: [
+            "HOME=$dir/home", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0",
+            "GIT_AUTHOR_NAME=Dev", "GIT_AUTHOR_EMAIL=dev@example.test", "GIT_COMMITTER_NAME=Dev", "GIT_COMMITTER_EMAIL=dev@example.test",
+        ]
+    })?
+}
+
+fn must(dir: str, script: str) -> str needs { Exec, std.test.Asserts } fails { std.sys.IoError } {
+    let reply = sh(dir, "set -e\n$script")?
+    std.test.assert_eq(script, "${reply.code} ${reply.stderr}", "0 ")
+    reply.stdout.trim()
+}
+
+fn facts_of(dir: str) -> SourceRepo needs { Exec, std.test.Asserts } fails { std.sys.IoError, Error } {
+    let reply = sh(dir, source_repo_script("$dir/home/src/app"))?
+    std.test.assert_eq("source", reply.code, 0)
+    let facts = parse_facts(reply.stdout)?
+    SourceRepo {
+        top: facts.get_cloned("top") ?? "", branch: facts.get_cloned("branch") ?? "", remote: facts.get_cloned("remote") ?? "",
+        upstream: facts.get_cloned("upstream") ?? "", head: facts.get_cloned("head") ?? "", url: "$dir/origin.git", home: facts.get_cloned("home") ?? "",
+    }
+}
+
+fn prepare(dir: str, repo: SourceRepo) -> u8 needs { Exec } fails { std.sys.IoError } {
+    let reply = sh(dir, target_prep_script(repo, "$dir/target-home/src/app", "$dir/tmux", "agents"))?
+    if reply.code == 0 && !reply.stdout.trim().ends_with("ok") { 98 } else { reply.code }
+}
+
+const NO_SESSION_TMUX: str = "printf '#!/bin/sh\\nexit 1\\n' >tmux; chmod +x tmux"
+
+test "the source must be a clean, pushed branch that tracks something" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-git")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let dir = std.sys.Fs.resolve(scratch.path())?
+        let _ = must(dir, SEED)?
+        let facts = facts_of(dir)?
+        assert facts.top == "$dir/home/src/app"
+        assert facts.branch == "topic"
+        assert facts.remote == "origin"
+        assert facts.upstream == "feature/x"
+        assert facts.head.len() == 40
+
+        let app = "$dir/home/src/app"
+        let _ = must(app, "echo x >stray")?
+        assert sh(dir, source_repo_script(app))?.code == 12
+        let _ = must(app, "git add stray; git commit -q -m stray")?
+        assert sh(dir, source_repo_script(app))?.code == 15
+        let _ = must(app, "git push -q origin HEAD:feature/x")?
+        assert sh(dir, source_repo_script(app))?.code == 0
+        let _ = must(app, "git checkout -q -b lonely")?
+        assert sh(dir, source_repo_script(app))?.code == 14
+        let _ = must(app, "git checkout -q --detach")?
+        assert sh(dir, source_repo_script(app))?.code == 13
+        assert sh(dir, source_repo_script("$dir/plain"))?.code == 11
+        assert sh(dir, source_repo_script("$dir/missing"))?.code == 10
+    }
+}
+
+test "a target without the checkout gets a clone that tracks the same upstream" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-git")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let dir = std.sys.Fs.resolve(scratch.path())?
+        let _ = must(dir, "$NO_SESSION_TMUX$SEED")?
+        let repo = facts_of(dir)?
+        assert prepare(dir, repo)? == 0
+        let target = "$dir/target-home/src/app"
+        assert must(target, "git rev-parse HEAD")? == repo.head
+        assert must(target, "git rev-parse --abbrev-ref 'topic@{u}'")? == "origin/feature/x"
+
+        let _ = must("$dir/home/src/app", "echo second >second; git add second; git commit -q -m second; git push -q origin HEAD:feature/x")?
+        let newer = facts_of(dir)?
+        assert newer.head != repo.head
+        assert prepare(dir, newer)? == 0
+        assert must(target, "git rev-parse HEAD")? == newer.head
+
+        let _ = must(target, "echo local >local; git add local; git commit -q -m local; git checkout -q main")?
+        assert prepare(dir, newer)? == 0
+        let _ = must(target, "git merge-base --is-ancestor ${newer.head} HEAD")?
+    }
+}
+
+test "a target that would lose work, or lacks the commit, is left as it was" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-git")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let dir = std.sys.Fs.resolve(scratch.path())?
+        let target = "$dir/target-home/src/app"
+        let _ = must(dir, "$NO_SESSION_TMUX$SEED")?
+        let _ = must(dir, "git clone -q origin.git target-home/src/app")?
+        let repo = facts_of(dir)?
+
+        let _ = must(target, "echo x >stray")?
+        assert prepare(dir, repo)? == 25
+        assert must(target, "git symbolic-ref --short HEAD; cat stray")? == "main\nx"
+        let _ = must(target, "git add stray; git commit -q -m stray; git checkout -q -b topic origin/feature/x; echo y >mine; git add mine; git commit -q -m mine; git checkout -q main")?
+
+        let _ = must("$dir/home/src/app", "echo second >second; git add second; git commit -q -m second; git push -q origin HEAD:feature/x")?
+        assert prepare(dir, facts_of(dir)?)? == 30
+        assert must(target, "git symbolic-ref --short HEAD")? == "main"
+
+        let unpushed = facts_of(dir)?
+        unpushed.head = must("$dir/home/src/app", "echo third >third; git add third; git commit -q -m third; git rev-parse HEAD")?
+        assert prepare(dir, unpushed)? == 31
+        assert must(target, "git symbolic-ref --short HEAD")? == "main"
+    }
+}
+
+test "every remote script reaches sh whole through a POSIX or fish login shell" {
+    let repo = SourceRepo { top: "/home/dev/it's here", branch: "topic", remote: "origin", upstream: "feature/x", head: "0123abcd", url: "git@example.test:dev/app.git", home: "/home/dev" }
+    let scripts: Vec<str> = [
+        probe_script("/run/current-system/sw/bin/tmux"),
+        remote_script("fleet-ports", PORTS_SCRIPT),
+        source_repo_script("/home/dev/it's here"),
+        target_prep_script(repo, "/Users/dev/it's here", "tmux", "agents"),
+        start_script("tmux", "agents", "/Users/dev/app", "claude --resume abc"),
+        stop_script("tmux", "agents", 101, "%4"),
+    ]
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live } {
+        for script in scripts {
+            assert !script.contains("\\")
+            let echo = "printf %s ${after_prefix(wrap_script(script), "sh -c ")}"
+            assert Exec.run(Call { argv: ["sh", "-c", echo.clone()] })?.stdout == script
+            assert Exec.run(Call { argv: ["fish", "--no-config", "-c", echo.clone()] })?.stdout == script
+            assert Exec.run(Call { argv: ["sh", "-n", "-c", script.clone()] })?.code == 0
+        }
+        let probe = listen_probe("localhost", Port.parse("5173")?)
+        assert Exec.run(Call { argv: ["fish", "--no-config", "--no-execute", "-c", probe] })?.code == 0
+    }
+}

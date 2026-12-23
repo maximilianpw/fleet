@@ -7,7 +7,7 @@ with the `expiring-first` routing strategy on top
 (`feat/expiring-first-routing`, `5eef07041507dc9be71d0b02b5e8f4911055d7eb`), including its schema and
 [API documentation](https://github.com/maximilianpw/CLIProxyAPI/blob/5eef07041507dc9be71d0b02b5e8f4911055d7eb/docs/quota-statistics.md).
 It does not follow a moving branch or require that PR to be merged. Go 1.26.10
-is built with a pinned source hash; Fleet's nixpkgs and Rust pins stay unchanged.
+is built with a pinned source hash; Fleet's nixpkgs pin stays unchanged.
 
 This is reusable wiring, **not a host activation**. Host selection, SOPS/agenix
 secret declarations, domains, Nginx ingress and backups belong in the consumer

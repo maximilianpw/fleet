@@ -1,0 +1,39 @@
+/// `fleet agents` as text, and `fleet agents --local`.
+namespace fleet
+
+pub fn render_agents(snapshots: Vec<Snapshot>, now: u64) -> str {
+    let out = render_agent_rows(snapshots, now)
+    if out.is_empty() { out = "No agents reported.\n" }
+    for s in snapshots {
+        if s.agents.is_some() { continue }
+        let why = match s.reach {
+            .Skipped => "offline",
+            .Auth => "SSH authentication failed",
+            .Unavailable => "unreachable",
+            _ => if s.tools.fleet is .Missing { "fleet is not on the remote PATH" } else { "agent state unavailable" },
+        }
+        out.push("${s.host}: $why\n")
+    }
+    out
+}
+
+priv fn render_agent_rows(snapshots: Vec<Snapshot>, now: u64) -> str {
+    let rows = ""
+    for s in snapshots {
+        let .Some(agents) = s.agents else { continue }
+        for a in agents {
+            rows.push("${pad(s.host, 18)} ${pad(printable(a.tmux_session ?? "-"), 14)} ${pad(a.state.label(), 13)} ${pad(printable(a.agent), 8)} ${pad(age_label(now, a.updated_at), 5)} ${printable(a.detail())}\n")
+        }
+    }
+    if rows.is_empty() { return "" }
+    "${pad("HOST", 18)} ${pad("SESSION", 14)} ${pad("STATE", 13)} ${pad("AGENT", 8)} ${pad("AGE", 5)} DETAIL\n$rows"
+}
+
+/// This machine's records only, without a configuration. Other machines call this over SSH.
+priv fn print_local_agents(json: bool) needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let now = now_secs()
+    let records = local_agents(agent_state_dir()?, tmux_panes(), now)?
+    if json { return write_stdout(pretty(records))? }
+    let here = Snapshot { host: "local", presence: .This, reach: .Local, tools: NO_TOOLS.clone(), agents: .Some(records) }
+    write_stdout(render_agents([here], now))?
+}

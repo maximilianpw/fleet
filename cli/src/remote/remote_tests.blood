@@ -1,0 +1,75 @@
+/// Quoting, printable text, Tailscale, and parsers that must survive anything.
+namespace fleet
+
+fn presence_in(peers: str, pin: str) -> Presence fails { Error } {
+    let c = parse_config(THREE_HOSTS.replace("ssh_target = \"workbox\"", "ssh_target = \"workbox\"$pin"))?
+    presence_of_all(c, parse_tailnet("{\"Peer\":{$peers}}")).get_cloned("workbox") ?? fail Error.Failed("no workbox")
+}
+
+test "tailscale's answer is matched to hosts by name, and the live node wins" {
+    let c = parse_config(THREE_HOSTS)?
+    let seen = presence_of_all(c, parse_tailnet(TAILNET))
+    assert seen.get_cloned("laptop") == Option.Some(Presence.This)
+    assert seen.get_cloned("workbox") == Option.Some(Presence.Online(.Direct))
+    assert seen.get_cloned("studio") == Option.Some(Presence.Offline(.Some("2026-10-01 08:30")))
+    let blind = presence_of_all(c, .None)
+    assert blind.get_cloned("laptop") == Option.Some(Presence.This)
+    assert blind.get_cloned("workbox") == Option.Some(Presence.Unknown)
+    assert parse_tailnet("not json").is_none()
+
+    let stale = r#""a":{"HostName":"workbox","DNSName":"workbox.t.ts.net.","Online":false}"#
+    let live = r#""z":{"HostName":"workbox","DNSName":"workbox-1.t.ts.net.","Online":true,"Active":true,"CurAddr":"192.0.2.9:1"}"#
+    let relayed = r#""b":{"HostName":"WorkBox","DNSName":"two.t.ts.net.","Online":true,"Active":true,"CurAddr":"","Relay":"fra"}"#
+    let later = r#""c":{"HostName":"workbox","DNSName":"three.t.ts.net.","Online":true,"Active":true,"CurAddr":"","Relay":"ams"}"#
+    assert presence_in("$stale,$live", "")? == Presence.Online(.Direct)
+    assert presence_in("$stale,$live", "\ntailscale_name = \"workbox-1\"")? == Presence.Online(.Direct)
+    assert presence_in("$stale,$live", "\ntailscale_name = \"workbox\"")? is .Offline(_)
+    assert presence_in("$relayed,$later", "")? == Presence.Online(.Relay("fra"))
+    assert presence_in("", "")? is .NotInTailnet
+}
+
+test "a query shares a connection when it can, and never forwards the agent" {
+    let shared = query_argv("box", "true", .Some("/tmp/fleet-ssh"), false)
+    assert shared.contains("-n") && shared.contains("ControlMaster=auto") && shared.contains("ControlPath=/tmp/fleet-ssh/%C") && shared.contains("ForwardAgent=no")
+    assert std.text.join(shared, "|").ends_with("|box|true")
+    let alone = query_argv("box", "true", .None, true)
+    assert !alone.contains("-n") && alone.contains("ControlMaster=no")
+}
+
+test "text from elsewhere is made printable before a terminal sees it" {
+    assert printable("a\x1b]0;x\x07b\n") == "a?]0;x?b?"
+    assert printable_lines("a\n\x1b[2Jb\r") == "a\n?[2Jb?"
+    assert printable("\u{9b}31m") == "?31m"
+}
+
+test "quoting survives any text" {
+    assert sh_quote("it's") == r#"'it'"'"'s'"#
+    assert wrap_script("echo 'a'") == r"sh -c 'echo '\''a'\'''"
+    for bad in ["a\\b", "a\nb"] { assert (try validate_script_value(bad)).is_err() }
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live } {
+        verify.property(seed: 7, trials: 60) { mut t =>
+            let text = ""
+            for _ in 0..t.pick(24) { text.push(["'", "\"", "$$", "`", " ", ";", "a", "é", "*", "~", "!", "#", "-", "(", "&", "{"][t.pick(16)]) }
+            let reply = (try Exec.run(Call { argv: ["sh", "-c", "printf %s ${sh_quote(text)}"] })).ok()
+            let nested = (try Exec.run(Call { argv: ["sh", "-c", wrap_script("printf %s ${sh_quote(text)}")] })).ok()
+            reply is .Some(Reply { code: 0, stdout: text2, .. }) && text2 == text && nested is .Some(Reply { stdout: text3, .. }) && text3 == text
+        }
+    }
+}
+
+test "no parser stops on arbitrary input" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let text = ""
+        for _ in 0..t.pick(40) { text.push(["\n", " ", "@ss", "@end", "@tmux", "|", ":", "[", "]", "path /a", "fleet-repos", "0", "65536", "-L", "ssh", "é", "\x00", "=", ",", "/"][t.pick(20)]) }
+        let _ = parse_ports(text)
+        let _ = parse_probe(text)
+        let _ = forward_rows(parse_processes(text))
+        let _ = read_scan(said(0, text, ""), false)
+        let _ = parse_keys(text)
+        let _ = parse_job(text)
+        let _ = parse_tailnet(text)
+        let _ = try Filter.parse(text)
+        let _ = try parse_config(text)
+        !printable(text).contains("\n")
+    }
+}

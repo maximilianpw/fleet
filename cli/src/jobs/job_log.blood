@@ -1,0 +1,65 @@
+/// A job's output, in chunks that rotate.
+namespace fleet
+
+pub const LOG_CHUNK: u64 = 524_288
+
+/// The output kept from absolute byte `from` on, and where it ends. Absolute positions stop a
+/// follower from showing a chunk twice when an older one rotates out.
+pub fn read_log(root: str, id: str, from: u64) -> (str, u64) needs { std.sys.Fs } fails { Error } {
+    let dir = job_dir(root, id)?
+    let position = from
+    let bytes = std.bytes.Bytes.new()
+    try {
+        let chunks: Vec<u64> = []
+        for entry in std.sys.Fs.list(dir)? {
+            if parse_decimal(std.text.strip_suffix(entry.name, ".log") ?? "") is .Some(n) { chunks.push(n) }
+        }
+        chunks.sort()
+        for chunk in chunks {
+            let base = chunk * LOG_CHUNK
+            let offset = if position > base { position - base } else { 0 }
+            if offset >= LOG_CHUNK { continue }
+            let n = try { read_chunk(std.path.join(dir, "$chunk.log"), offset, mut bytes)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                _ => ?,
+            }
+            position = base + offset + n
+        }
+    } catch { e => fail io_failed("cannot read the log of job $id", e) }
+    (std.text.from_utf8_lossy(bytes.view_of()), position)
+}
+
+priv fn read_chunk(path: str, offset: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let got: u64 = 0
+    while offset + got < LOG_CHUNK {
+        let n = std.sys.Fs.read_at(fd, offset + got, LOG_CHUNK - offset - got, mut into)?
+        if n == 0 { break }
+        got += n
+    }
+    got
+}
+
+/// The current and the previous chunk, so a job that never stops printing cannot fill the disk
+/// and a reader never has to lock.
+pub struct JobLog { dir: str, chunk: u64, used: u64 }
+
+pub fn JobLog.append(mut log: JobLog, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: u64 = 0
+    loop {
+        if log.used == LOG_CHUNK && at < bytes.len {
+            log.chunk += 1
+            log.used = 0
+            if log.chunk >= 2 { std.sys.Fs.remove(std.path.join(log.dir, "${log.chunk - 2}.log"))? }
+        }
+        let n = std.num.min(bytes.len - at, LOG_CHUNK - log.used)
+        let fd = std.sys.Fs.open(std.path.join(log.dir, "${log.chunk}.log"), .Append)?
+        let wrote = try std.sys.Fs.write_all(fd, bytes[at..at + n])
+        std.sys.Fs.close_quiet(move fd)
+        wrote?
+        log.used += n
+        at += n
+        if at >= bytes.len { return }
+    }
+}

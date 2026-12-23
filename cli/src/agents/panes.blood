@@ -1,0 +1,37 @@
+/// Asks tmux which panes exist.
+namespace fleet
+
+@derive(Eq)
+pub struct Pane { pub server: u32, pub id: str, pub session: str }
+
+@derive(Eq)
+pub enum Panes {
+    Live { panes: Vec<Pane> }
+    /// tmux is installed and no server runs, so every pane is gone.
+    NoServer
+    /// tmux could not be asked. Reported states stand.
+    Unknown
+}
+
+pub fn tmux_panes() -> Panes needs { Exec } {
+    let .Some(reply) = ask_tmux(["list-panes", "-a", "-F", r"#{pid} #{pane_id} #{session_name}"]) else { return .Unknown }
+    if reply.timed_out { return .Unknown }
+    if reply.code != 0 {
+        let none = reply.stderr.contains("no server running") || reply.stderr.contains("error connecting")
+        return if none { .NoServer } else { .Unknown }
+    }
+    let panes: Vec<Pane> = []
+    for line in reply.stdout.lines() {
+        let .Some((server, rest)) = split_once(line.trim(), " ") else { continue }
+        let .Some((id, session)) = split_once(rest, " ") else { continue }
+        let .Some(pid) = parse_u32(server) else { continue }
+        if !session.is_empty() { panes.push(Pane { server: pid, id: id.clone(), session: session.clone() }) }
+    }
+    .Live(panes)
+}
+
+pub fn ask_tmux(args: Vec<str>) -> Option<Reply> needs { Exec } {
+    let argv: Vec<str> = ["tmux"]
+    argv.append_cloned(args)
+    (try Exec.run(Call { argv, timeout: std.time.seconds(3), grace: std.time.seconds(1) })).ok()
+}

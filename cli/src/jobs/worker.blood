@@ -1,0 +1,107 @@
+/// The detached process that owns one job. Only it signals the job's commands, and only while
+/// they are its unreaped children, so a stop can never reach a recycled PID.
+namespace fleet
+
+/// Starts a worker in a session of its own, so closing the terminal does not end the job, and
+/// answers the id it chose.
+pub fn launch_worker(plan: Launch) -> str needs { std.sys.Process, std.sys.ProcSys } fails { Error } {
+    let line = std.bytes.Bytes.new()
+    try {
+        let argv: Vec<str> = [std.sys.Process.self_path()?, "job-worker"]
+        let child = std.sys.spawn_io(command_of(argv, []), std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true,
+        })?
+        let told = try {
+            child.write_all(std.json.encode(plan))?
+            child.close_stdin()
+            while !std.text.from_utf8_lossy(line.view_of()).contains("\n") {
+                if child.read_stdout_some(mut line)? == 0 { break }
+            }
+        }
+        match move child.detach() {
+            .Ok(_) => (),
+            .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort(),
+        }
+        told?
+    } catch { e => fail io_failed("cannot start the job worker", e) }
+    let id = std.text.from_utf8_lossy(line.view_of()).trim()
+    if id.is_empty() { fail .Failed("fleet: job worker could not start; check your state directory") }
+    id
+}
+
+pub fn run_worker()
+    needs { Exec, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let input = std.bytes.Bytes.new()
+    try { while std.sys.Stdio.read_in(mut input)? > 0 {} } catch { e => fail io_failed("cannot read the job", e) }
+    let plan = try { std.json.decode_bytes<Launch>(input.view_of())? } catch { bad => fail .Failed("fleet: cannot read the job: ${bad.format()}") }
+    let root = jobs_root()?
+    let started = now_ms()
+    let id = "${hex(started)}-${hex(std.sys.Process.pid().to_u64())}"
+    let dir = std.path.join(root, id)
+    try {
+        make_private_dir(root)?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.Fs.with_lock(std.path.join(dir, "owner"), .Exclusive, { => work_through(dir, id, started, plan)? })?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failed("job $id failed at $path", std.sys.IoError { kind, path: path.clone() }),
+        _ => ?,
+    }
+}
+
+priv fn hex(n: u64) -> str {
+    std.text.fmt_hex_u64(n, 1)
+}
+
+priv fn work_through(dir: str, id: str, started: u64, plan: Launch)
+    needs { Exec, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let steps = plan.steps.len()
+    let job = Job {
+        id: id.clone(), name: plan.name.clone(), cwd: std.sys.cwd()?, started_ms: started, finished_ms: .None,
+        step: 1, steps, checkout: .None,
+    }
+    let log = JobLog { dir: dir.clone(), chunk: 0, used: 0 }
+    log.append([])?
+    save_job(dir, job)?
+    write_stdout("$id\n")?
+    job.checkout = current_tree(job.cwd)
+    for i in 0..steps {
+        job.step = i + 1
+        save_job(dir, job)?
+        if stop_asked(dir) { job.enter(.Stopped); break }
+        if steps > 1 { log.append("\n── Step ${job.step} of $steps ──\n")? }
+        let ended = run_step(plan.steps[i], mut log)?
+        if ended == JobPhase.Exited(0) && job.step < steps { continue }
+        job.enter(ended)
+        break
+    }
+    job.finished_ms = .Some(now_ms())
+    save_job(dir, job)?
+}
+
+priv fn stop_asked(dir: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(std.path.join(dir, "stop"))).ok() ?? false
+}
+
+priv fn run_step(argv: Vec<str>, mut log: JobLog) -> JobPhase
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let child = try {
+        std.sys.spawn_io(command_of(argv, ["FLEET_UNATTENDED=1"]), std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+        })?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            log.append("fleet: cannot start ${argv[0]}: ${kind.message()}\n")?
+            return .Exited(if kind is .NotFound { 127 } else { 1 })
+        },
+    }
+    match (try follow_child(mut child, mut log)) {
+        .Ok(phase) => {
+            let _ = child.wait()?
+            phase
+        },
+        .Err(e) => {
+            child.abort()
+            fail e.clone()
+        },
+    }
+}

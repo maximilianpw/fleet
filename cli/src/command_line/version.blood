@@ -1,0 +1,4 @@
+/// The release number. `package.blood` carries the same one.
+namespace fleet
+
+pub const VERSION: str = "1.1.0"

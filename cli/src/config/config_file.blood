@@ -1,0 +1,158 @@
+/// Finds the TOML file and turns it into a `Config`.
+namespace fleet
+
+/// `--config`, then `FLEET_CONFIG`, then the XDG path, then the home path. A path that was
+/// selected and is missing is an error; Fleet never falls through to the next one.
+pub fn load_config(explicit: Option<str>) -> Config needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (path, missing) = if explicit is .Some(p) {
+        (p.clone(), "fleet: configuration file not found: $p")
+    } else if std.sys.Env.var_non_empty("FLEET_CONFIG") is .Some(p) {
+        (p.clone(), "fleet: FLEET_CONFIG file not found: $p")
+    } else {
+        let p = default_config_path()?
+        (p.clone(), "fleet: no configuration file found (looked for $p)\ncreate one or pass --config PATH or set FLEET_CONFIG")
+    }
+    if !is_file(path) { fail .Invalid(missing) }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail .Invalid("fleet: failed to read configuration $path: ${kind.message()}"),
+        std.Malformed { .. } => fail .Invalid("fleet: failed to read configuration $path: stream did not contain valid UTF-8"),
+    }
+    parse_config(text)?
+}
+
+priv fn default_config_path() -> str needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(dir) { return std.path.join(dir, "fleet/config.toml") }
+    std.path.join(home_dir()?, ".config/fleet/config.toml")
+}
+
+pub fn parse_config(text: str) -> Config fails { Error } {
+    let file = try { decode_toml<ConfigFile>(text)? } catch {
+        e => fail .Invalid("fleet: invalid configuration: ${e.message()}"),
+    }
+    if file.schema_version != 1 {
+        fail .Invalid("fleet: unsupported schema_version ${file.schema_version}; supported version is 1")
+    }
+    let supervisor = Supervisor.None
+    let mappings: Vec<Mapping> = []
+    if file.tunnels is .Some(t) {
+        supervisor = match t.supervisor ?? "none" {
+            "none" => .None,
+            "launchd" => .Launchd,
+            other => fail .Invalid("fleet: invalid configuration: tunnels.supervisor: expected `none` or `launchd`, got `$other`"),
+        }
+        for m in t.mappings {
+            mappings.push(Mapping {
+                host: m.host.clone()
+                local_port: Port.from_i64(m.local_port)?
+                remote_port: Port.from_i64(m.remote_port)?
+                remote_host: m.remote_host.clone()
+                label: m.label.clone()
+            })
+        }
+    }
+    let hosts: Vec<Host> = []
+    for name in sorted_keys(file.hosts) {
+        let .Some(h) = file.hosts.get_view(name) else { continue }
+        hosts.push(host_of(name, h)?)
+    }
+    let config = Config { current_host: file.current_host, hosts, repo_aliases: file.repo_aliases, supervisor, mappings }
+    validate_config(config)?
+    config
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ConfigFile {
+    schema_version: i64
+    current_host: str
+    hosts: Map<str, HostFile>
+    @std.Json(default)
+    repo_aliases: Map<str, str>
+    tunnels: Option<TunnelsFile>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HostFile {
+    ssh_target: str
+    aliases: Vec<str>
+    os: str
+    role: str
+    user: str
+    client_enrolled: bool
+    gui: bool
+    long_running_agents: bool
+    display_target: Option<str>
+    tmux_target: Option<str>
+    forward_target: Option<str>
+    tmux_command: Option<str>
+    tmux_session: Option<str>
+    t3code_port: Option<i64>
+    tailscale_name: Option<str>
+    @std.Json(default)
+    repo_roots: Vec<str>
+    @std.Json(default)
+    alias_targets: Map<str, AliasFile>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AliasFile {
+    ssh_target: Option<str>
+    tmux_target: Option<str>
+    forward_target: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TunnelsFile {
+    supervisor: Option<str>
+    @std.Json(default)
+    mappings: Vec<MappingFile>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MappingFile {
+    host: str
+    local_port: i64
+    remote_port: i64
+    remote_host: str
+    label: str
+}
+
+priv fn host_of(name: str, h: HostFile) -> Host fails { Error } {
+    let port: Option<Port> = match h.t3code_port {
+        .Some(p) => .Some(Port.from_i64(p)?),
+        .None => .None,
+    }
+    let alias_targets: Map<str, AliasTargets> = Map.new()
+    for key in sorted_keys(h.alias_targets) {
+        let .Some(t) = h.alias_targets.get_view(key) else { continue }
+        alias_targets.insert(key.clone(), AliasTargets {
+            ssh_target: t.ssh_target.clone()
+            tmux_target: t.tmux_target.clone()
+            forward_target: t.forward_target.clone()
+        })
+    }
+    Host {
+        name: name.clone()
+        ssh_target: h.ssh_target.clone()
+        display_target: (h.display_target ?? h.ssh_target).clone()
+        tmux_target: h.tmux_target.clone()
+        forward_target: (h.forward_target ?? h.ssh_target).clone()
+        tmux_command: (h.tmux_command ?? "tmux").clone()
+        tmux_session: (h.tmux_session ?? "main").clone()
+        aliases: h.aliases.clone()
+        alias_targets
+        os: h.os.clone()
+        role: h.role.clone()
+        user: h.user.clone()
+        client_enrolled: h.client_enrolled
+        gui: h.gui
+        long_running_agents: h.long_running_agents
+        t3code_port: port
+        tailscale_name: h.tailscale_name.clone()
+        repo_roots: h.repo_roots.clone()
+    }
+}

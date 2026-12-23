@@ -1,0 +1,30 @@
+/// A port from 1 to 65535.
+namespace fleet
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Port { priv n: u16 }
+
+pub fn Port.number(p: Port) -> u16 { p.n }
+
+impl Show for Port {
+    fn show(x: Self, mut s: str) { s.push_u64(x.n.to_u64()) }
+}
+
+pub fn Port.parse(raw: str) -> Port fails { Error } {
+    if !is_decimal(raw) { fail .Invalid("fleet: ports must be numeric") }
+    let value = parse_decimal(raw) ?? fail Error.Invalid("fleet: ports must be numeric")
+    if value > 9_223_372_036_854_775_807 { fail .Invalid("fleet: ports must be numeric") }
+    Port.from_i64(value.to_i64())?
+}
+
+pub fn Port.from_i64(value: i64) -> Port fails { Error } {
+    if value < 1 || value > 65535 { fail .Invalid("fleet: port out of range: $value (valid ports are 1-65535)") }
+    Port { n: value.to_u16() }
+}
+
+pub fn port_number(p: Option<Port>) -> Option<u16> {
+    match p {
+        .Some(port) => .Some(port.number()),
+        .None => .None,
+    }
+}

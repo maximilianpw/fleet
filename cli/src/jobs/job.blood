@@ -1,0 +1,70 @@
+/// A background job and the states it goes through.
+namespace fleet
+
+@derive(std.Json)
+pub struct Job {
+    pub id: str
+    pub name: str
+    pub cwd: str
+    pub started_ms: u64
+    pub finished_ms: Option<u64>
+    pub step: u64
+    pub steps: u64
+    pub checkout: Option<TreeState>
+    /// `state` and `code` are one `JobPhase` in the file; use `phase` and `enter`.
+    priv state: StateName = .Running
+    @std.Json(omit_empty: true)
+    priv code: Option<u8> = .None
+    pub seen: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum JobPhase {
+    Running
+    Exited { code: u8 }
+    Stopped
+    /// The worker died without recording an end. Its command may still run.
+    Interrupted
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+priv enum StateName { Running, Exited, Stopped, Interrupted }
+
+pub fn Job.phase(j: Job) -> JobPhase {
+    match j.state {
+        .Running => .Running,
+        .Exited => .Exited(j.code ?? 1),
+        .Stopped => .Stopped,
+        .Interrupted => .Interrupted,
+    }
+}
+
+pub fn Job.enter(mut j: Job, phase: JobPhase) {
+    j.code = .None
+    j.state = match phase {
+        .Running => .Running,
+        .Exited(code) => { j.code = .Some(code); StateName.Exited },
+        .Stopped => .Stopped,
+        .Interrupted => .Interrupted,
+    }
+}
+
+pub fn Job.is_running(j: Job) -> bool { j.state is .Running }
+
+pub fn Job.label(j: Job) -> str {
+    match j.phase() {
+        .Running => "running",
+        .Exited(code) => if code == 0 { "passed" } else { "failed ($code)" },
+        .Stopped => "stopped",
+        .Interrupted => "interrupted",
+    }
+}
+
+pub fn Job.detail(j: Job, now: u64) -> str {
+    if j.state is .Interrupted { return j.label() }
+    let end = j.finished_ms ?? now
+    let elapsed = if end > j.started_ms { (end - j.started_ms) / 1000 } else { 0 }
+    let step = if j.steps > 1 { "step ${j.step}/${j.steps} · " } else { "" }
+    "${j.label()} · $step${elapsed}s"
+}

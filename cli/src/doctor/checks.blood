@@ -1,0 +1,122 @@
+/// The checks: SSH, managed tunnels, remote tools and the desktop driver.
+namespace fleet
+
+/// A fresh connection on purpose: a live shared master would hide a broken login. `-n` keeps ssh
+/// off stdin.
+priv fn doctor_ssh(target: str, command: str) -> Reply needs { Exec } {
+    let argv: Vec<str> = ["ssh", "-n"]
+    for option in ["BatchMode=yes", "ConnectTimeout=10", "ControlMaster=no", "ControlPath=none", "ForwardAgent=no"] {
+        argv.push("-o")
+        argv.push(option.clone())
+    }
+    argv.push(target.clone())
+    argv.push(command.clone())
+    try { Exec.run(Call { argv, timeout: std.time.seconds(15) })? } catch {
+        e => Reply { code: 255, stdout: "", stderr: "failed to spawn ssh: ${e.kind.message()}" },
+    }
+}
+
+/// `/dev/tcp` is a bash feature, so the probe names bash instead of trusting the login shell.
+priv fn listen_probe(host: str, port: Port) -> str {
+    "bash -c 'command -v timeout >/dev/null || exit 69; if timeout 3 bash -c \"exec 3<>/dev/tcp/$host/$port\"; then exit 0; else exit 1; fi'"
+}
+
+priv fn ssh_state(found: Resolved) -> SshState needs { Exec } {
+    if found.is_local { return .Skipped }
+    let reply = doctor_ssh(found.host.ssh_target, ":")
+    if reply.success() { return .Reachable }
+    if ssh_failure(reply.stderr) is .Auth { .Auth } else { .Unavailable }
+}
+
+priv fn check_tunnels(c: Config, found: Resolved, uid: u32, reachable: bool, mut out: Vec<Finding>)
+    needs { Exec, std.sys.Net } {
+    let any = false
+    for m in c.mappings {
+        let .Some(to) = c.resolve(m.host) else { continue }
+        if to.host.name != found.host.name { continue }
+        any = true
+        check_tunnel(m, c.supervisor, uid, found.host, reachable, mut out)
+    }
+    if !any { out.push(.Note(if c.mappings.is_empty() { NO_TUNNELS } else { "No managed tunnels target ${found.host.name}." })) }
+}
+
+priv fn check_tunnel(m: Mapping, supervisor: Supervisor, uid: u32, h: Host, reachable: bool, mut out: Vec<Finding>)
+    needs { Exec, std.sys.Net } {
+    let seen = observe(m, supervisor, uid)
+    let port = m.local_port
+    let remote = "skipped"
+    if reachable && !(seen.job.state is .Paused) {
+        let reply = doctor_ssh(h.ssh_target, listen_probe(m.remote_host, m.remote_port))
+        remote = match reply.code { 0 => "listening", 1 => "down", _ => "unknown" }
+        if remote == "unknown" {
+            out.push(.Unhealthy("remote TCP probe failed for ${h.name} (SSH/probe exit ${reply.code}); app state unknown"))
+        }
+    }
+    out.push(.Tunnel { local_port: port.number(), supervisor: seen.job.state.word(), local: seen.holder.word(), remote: remote.clone() })
+    match seen.job.state {
+        .Paused => return,
+        .Unsupervised => {
+            out.push(.Unhealthy("managed tunnel for local port $port is not supervised on this host"))
+            return
+        },
+        .Running => (),
+        _ => out.push(.Unhealthy("managed tunnel for local port $port is not running")),
+    }
+    match seen.holder {
+        .Other => out.push(.Unhealthy("local port $port is occupied by an unrelated process")),
+        .Unknown => out.push(.Unhealthy("local port $port listener ownership could not be verified")),
+        .Nobody => if seen.job.state is .Running {
+            out.push(.Unhealthy("managed tunnel for local port $port is not listening on 127.0.0.1"))
+        },
+        .Tunnel => (),
+    }
+    if remote == "down" {
+        out.push(.Unhealthy("remote app is not listening on ${h.name} ${m.remote_host}:${m.remote_port}"))
+    }
+}
+
+/// tmux has to exist. A missing or different `fleet` is only a warning, because only `agents`
+/// and `move` need it there.
+priv fn check_tools(found: Resolved, r: Remote, mut out: Vec<Finding>) needs { Exec } {
+    let h = found.host.clone()
+    let command = if found.is_local { "tmux" } else { h.tmux_command.clone() }
+    let tools = if found.is_local {
+        local_tools()
+    } else {
+        let reply = r.run(Endpoint.of(found), probe_script(command))
+        let probe = parse_probe(reply.stdout)
+        if !reply.success() && !probe.complete {
+            out.push(.Warning("could not check tmux and fleet on ${h.name}: ${reply.stderr.trim()}"))
+            return
+        }
+        probe.tools.clone()
+    }
+    let available: Option<bool> = match tools.tmux { .Ok => .Some(true), .Missing => .Some(false), .Unknown => .None }
+    out.push(.Tmux { command: command.clone(), available })
+    if tools.tmux is .Missing { out.push(.Unhealthy("tmux command $command is not available on ${h.name}")) }
+    if found.is_local { return }
+    match tools.fleet {
+        .Version(version) => {
+            out.push(.Fleet(.Some(version.clone())))
+            if version != VERSION { out.push(.Warning("${h.name} runs fleet $version; this machine runs $VERSION")) }
+        },
+        .Missing => {
+            out.push(.Fleet(.None))
+            out.push(.Warning("fleet is not on the non-interactive SSH PATH of ${h.name}; agent status and move need it"))
+        },
+        .Unknown => (),
+    }
+    if h.gui { check_cua_driver(found, r, mut out) }
+}
+
+priv fn check_cua_driver(found: Resolved, r: Remote, mut out: Vec<Finding>) needs { Exec } {
+    let reply = r.run(Endpoint.of(found), remote_script("fleet-cua", "if command -v cua-driver >/dev/null 2>&1; then cua-driver --version 2>/dev/null; else echo missing; fi"))
+    let line = (reply.stdout.lines().get_cloned(0) ?? "").trim()
+    if !reply.success() || line.is_empty() { return }
+    if line == "missing" {
+        out.push(.CuaDriver(.None))
+        out.push(.Warning("cua-driver is not on the non-interactive SSH PATH of ${found.host.name}; fleet computer needs it"))
+    } else {
+        out.push(.CuaDriver(.Some(after_prefix(line, "cua-driver "))))
+    }
+}

@@ -1,0 +1,234 @@
+namespace fleet
+
+/// Ports nothing else is likely to hold: an occupied one is found by really connecting to it.
+const P1: u16 = 39517
+const P2: u16 = 39518
+
+fn mac(supervisor: str) -> Config fails { Error } {
+    parse_config("""
+        schema_version = 1
+        current_host = "laptop"
+        [hosts.laptop]
+        ssh_target = "laptop"
+        aliases = []
+        os = "darwin"
+        role = "interface"
+        user = "developer"
+        client_enrolled = true
+        gui = true
+        long_running_agents = false
+        [hosts.workbox]
+        ssh_target = "workbox"
+        aliases = ["dev"]
+        os = "linux"
+        role = "compute"
+        user = "developer"
+        client_enrolled = true
+        gui = false
+        long_running_agents = true
+        [tunnels]
+        supervisor = "$supervisor"
+        [[tunnels.mappings]]
+        local_port = $P1
+        host = "workbox"
+        remote_port = 3000
+        remote_host = "localhost"
+        label = "${tunnel_label(P1)}"
+        [[tunnels.mappings]]
+        local_port = $P2
+        host = "dev"
+        remote_port = 5173
+        remote_host = "localhost"
+        label = "${tunnel_label(P2)}"
+        """)?
+}
+
+fn mac_env() -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HOME", "/Users/dev"), ("PATH", "/bin")])? }
+
+/// The files launchctl's presence and each job's plist are read from.
+fn mac_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/bin")?
+    std.sys.Fs.make_dir_all("/Users/dev/Library/LaunchAgents")?
+    std.sys.write_text("/bin/launchctl", "")?
+    std.sys.write_text(launch_agent_plist("/Users/dev", tunnel_label(P1)), "")?
+}
+
+fn both_running() -> World {
+    let w = World {}
+    w.start_tunnel(P1, 42)
+    w.start_tunnel(P2, 52)
+    w
+}
+
+fn port(n: u16) -> Port fails { Error } { Port.parse("$n")? }
+
+test "status reads each job once and reports who holds the port" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, Exec.World(both_running()) } {
+        mac_files()?
+        let text = tunnel_status(mac("launchd")?, false)?
+        assert count_calls("print gui/") == 2
+        assert count_calls("print-disabled") == 2
+        assert text.lines().get_cloned(1) == Option.Some("$P1    workbox:localhost:3000       launchd      running    owned")
+    }
+}
+
+test "status without a supervisor asks launchd nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, Exec.World(World {}) } {
+        let text = tunnel_status(mac("none")?, false)?
+        assert text.contains("unsupervised")
+        assert text.contains("installed only on macOS (launchd)")
+        assert count_calls("launchctl") == 0
+    }
+}
+
+test "pausing stops only that job and is what a new login sees" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, Exec.World(both_running()) } {
+        mac_files()?
+        let c = mac("launchd")?
+        assert pause_tunnel(c, port(P1)?)? == "fleet: paused managed tunnel for local port $P1\n"
+        assert count_calls("bootout --wait gui/") == 1
+        assert count_calls(tunnel_label(P2)) == 0
+        assert Seen.world().disabled.contains(tunnel_label(P1))
+        assert job_state(c.supervisor, 501, tunnel_label(P1)).state is .Paused
+        assert job_state(c.supervisor, 501, tunnel_label(P2)).state is .Running
+    }
+}
+
+test "resuming a running tunnel changes nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, Exec.World(both_running()) } {
+        mac_files()?
+        assert resume_tunnel(mac("launchd")?, port(P1)?)?.contains("already running")
+        assert count_calls("enable") + count_calls("bootstrap") + count_calls("kickstart") == 0
+    }
+}
+
+test "resuming refuses a port that something else holds, and the pause stays" {
+    let w = World {}
+    w.disabled.insert(tunnel_label(P1))
+    w.listeners.insert("$P1", [99])
+    w.processes.insert("99", "1 node")
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, Exec.World(move w) } {
+        mac_files()?
+        let refused = message_of(try resume_tunnel(mac("launchd")?, port(P1)?))
+        assert refused.starts_with("1 fleet: local port $P1 is occupied by an unrelated process; not killing it")
+        assert Seen.world().disabled.contains(tunnel_label(P1))
+        assert count_calls("launchctl enable") + count_calls("kickstart") == 0
+    }
+}
+
+test "resuming a job launchd does not know loads it, and does not start it twice" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, Exec.World(World {}) } {
+        mac_files()?
+        let _ = resume_tunnel(mac("launchd")?, port(P1)?)?
+        assert count_calls("launchctl bootstrap gui/") == 1
+        assert count_calls("kickstart") == 0
+        assert Seen.world().running.contains(tunnel_label(P1))
+    }
+}
+
+test "resuming a loaded job that is stopped starts it" {
+    let w = World {}
+    w.loaded.insert(tunnel_label(P1))
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, Exec.World(move w) } {
+        mac_files()?
+        let _ = resume_tunnel(mac("launchd")?, port(P1)?)?
+        assert count_calls("bootstrap") == 0
+        assert Seen.world().running.contains(tunnel_label(P1))
+    }
+}
+
+test "a launchctl step that fails is reported by name" {
+    for (verb, expected) in [
+        ("disable", "1 fleet: failed to persist pause for "),
+        ("bootout", "1 fleet: failed to stop managed tunnel job "),
+        ("enable", "1 fleet: failed to clear pause for "),
+        ("bootstrap", "1 fleet: failed to load managed tunnel job "),
+        ("kickstart", "1 fleet: failed to start managed tunnel job "),
+    ] {
+        let pausing = verb == "disable" || verb == "bootout"
+        let w = if pausing { both_running() } else { World {} }
+        if verb == "kickstart" { w.loaded.insert(tunnel_label(P1)) }
+        w.broken.insert(verb.clone())
+        provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, Exec.World(move w) } {
+            mac_files()?
+            let c = mac("launchd")?
+            let got = message_of(if pausing { try pause_tunnel(c, port(P1)?) } else { try resume_tunnel(c, port(P1)?) })
+            assert got.starts_with(expected)
+        }
+    }
+}
+
+test "a launchd that cannot be read is not a missing job" {
+    let w = both_running()
+    w.on(["launchctl print gui/"], said(1, "", "Operation not permitted"))
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, Exec.World(move w) } {
+        mac_files()?
+        let c = mac("launchd")?
+        assert message_of(try resume_tunnel(c, port(P1)?)).contains("could not read launchd state")
+        assert count_calls("bootstrap") + count_calls("enable") == 0
+    }
+}
+
+test "pausing needs a supervisor, launchctl and a known port" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, Exec.World(World {}) } {
+        assert message_of(try pause_tunnel(mac("none")?, port(P1)?)).starts_with("2 fleet: managed tunnels are supervised by macOS launchd")
+        assert message_of(try pause_tunnel(mac("launchd")?, port(P1)?)) == "1 fleet: launchctl is required to manage Darwin tunnel jobs"
+        mac_files()?
+        assert message_of(try pause_tunnel(mac("launchd")?, port(9)?)) == "2 fleet: no managed tunnel for local port 9"
+        assert count_calls("launchctl") == 0
+    }
+}
+
+test "the tunnel holds its port as the job or as the job's own ssh" {
+    let w = World {}
+    w.processes.insert("43", "42 ssh")
+    w.processes.insert("44", "43 /usr/bin/ssh")
+    w.processes.insert("45", "42 python3")
+    w.processes.insert("99", "1 node")
+    w.listeners.insert("1", [42])
+    w.listeners.insert("2", [43])
+    w.listeners.insert("3", [43, 99])
+    w.listeners.insert("4", [44])
+    w.listeners.insert("5", [45])
+    w.listeners.insert("6", [98])
+    provide { std.sys.Net.Live, Exec.World(move w) } {
+        assert port_holder(port(1)?, .Some(42)) is .Tunnel
+        assert port_holder(port(2)?, .Some(42)) is .Tunnel
+        assert port_holder(port(3)?, .Some(42)) is .Other
+        assert port_holder(port(4)?, .Some(42)) is .Other
+        assert port_holder(port(5)?, .Some(42)) is .Other
+        assert port_holder(port(6)?, .Some(42)) is .Other
+        assert port_holder(port(2)?, .None) is .Other
+    }
+}
+
+test "a port lsof is silent about is tried before it is called free" {
+    provide { std.sys.Net.Live, Exec.World(World {}) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let taken = std.sys.Net.local_port(listener)?
+        assert port_holder(port(taken)?, .Some(42)) is .Other
+        assert port_holder(port(P1)?, .Some(42)) is .Nobody
+    }
+}
+
+test "without lsof the holder is unknown" {
+    let w = World {}
+    w.on(["lsof"], Reply { code: 124, stdout: "", stderr: "", timed_out: true })
+    provide { std.sys.Net.Live, Exec.World(move w) } { assert port_holder(port(P1)?, .Some(42)) is .Unknown }
+}
+
+test "a forward is managed only when it belongs to the job" {
+    let w = both_running()
+    w.processes.insert("77", "1 ssh")
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, Exec.World(move w) } {
+        let c = mac("launchd")?
+        assert forward_owner(c, 43, P1) is .Unclear
+        mac_files()?
+        assert forward_owner(c, 43, P1) is .Managed(_)
+        assert forward_owner(c, 77, P1) is .Unmanaged
+        assert forward_owner(c, 78, P1) is .Unclear
+        assert forward_owner(c, 43, 4000) is .Unmanaged
+        assert forward_owner(mac("none")?, 43, P1) is .Unmanaged
+    }
+}

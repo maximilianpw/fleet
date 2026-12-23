@@ -1,0 +1,208 @@
+namespace fleet
+
+const SOURCE_FACTS: str = "top=/home/dev/src/app\nbranch=topic\nremote=origin\nupstream=feature/x\nhead=0123abcd\nurl=git@example.test:dev/app.git\nhome=/home/dev\n"
+
+fn agent_as(state: str) -> str { WAITING_AGENT.replace("needs-input", state) }
+
+/// A move from workbox to studio in which every step succeeds.
+fn move_world(agents: str) -> World {
+    let w = World {}
+    w.on(["workbox", "fleet-agents"], said(0, agents, ""))
+    w.on(["workbox", "fleet-git-source"], said(0, SOURCE_FACTS, ""))
+    w.on(["studio", "fleet-target-home"], said(0, "home=/Users/dev\n", ""))
+    for step in ["fleet-target-prep", "fleet-transcript-commit", "fleet-transcript-discard", "fleet-start"] {
+        w.on(["studio", step.clone()], said(0, "ok\n", ""))
+    }
+    w.on(["workbox", "fleet-stop"], said(0, "", ""))
+    w
+}
+
+fn call_with(host: str, step: str) -> str needs { Seen } {
+    for line in Seen.calls() { if line.contains(" $host ") && line.contains(": $step;") { return line.clone() } }
+    ""
+}
+
+fn steps_run() -> Vec<str> needs { Seen } {
+    let out: Vec<str> = []
+    for line in Seen.calls() {
+        let (_, rest) = split_once(line, "sh -c ': ") ?? continue
+        let (step, _) = split_once(rest, ";") ?? continue
+        out.push("${if line.contains(" workbox ") { "workbox" } else { "studio" }} $step")
+    }
+    out
+}
+
+test "a move starts the conversation on the target, then ends the source" {
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move_world(agent_as("done"))) } {
+        three_hosts()?
+        let got = fleet(["move", "dev", "agents", "studio"])?
+        assert got.err == ""
+        assert got.code == 0
+        assert steps_run() == [
+            "workbox fleet-agents", "workbox fleet-git-source", "studio fleet-target-home", "studio fleet-target-prep",
+            "workbox fleet-transcript-read", "studio fleet-transcript-write", "studio fleet-transcript-commit", "studio fleet-start",
+            "workbox fleet-agents", "workbox fleet-stop",
+        ]
+        let kept = "/Users/dev/.claude/projects/-Users-dev-src-app/abc.jsonl"
+        assert call_with("studio", "fleet-transcript-write").contains("$kept.fleet-move.tmp")
+        assert call_with("studio", "fleet-transcript-commit").contains(kept)
+        let prep = call_with("studio", "fleet-target-prep")
+        for part in ["git@example.test:dev/app.git", "feature/x", "0123abcd", "--is-ancestor"] { assert prep.contains(part) }
+        let start = call_with("studio", "fleet-start")
+        assert start.contains("claude --resume abc")
+        assert start.contains("/Users/dev/src/app")
+        assert got.out.contains("attach with: fleet ssh studio agents")
+    }
+}
+
+test "a custom resume command still takes the transcript along" {
+    let agent = agent_as("done").replace("\"session_id\"", "\"resume_command\":\"claude --resume abc --model opus\",\"session_id\"")
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move_world(agent)) } {
+        three_hosts()?
+        assert fleet(["move", "workbox", "agents", "studio"])?.code == 0
+        assert call_with("studio", "fleet-start").contains("claude --resume abc --model opus")
+        assert call_with("studio", "fleet-transcript-commit") != ""
+    }
+}
+
+test "keep leaves the source running and succeeds" {
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move_world(agent_as("done"))) } {
+        three_hosts()?
+        let got = fleet(["move", "workbox", "agents", "studio", "--keep"])?
+        assert got.code == 0
+        assert got.out.contains("kept the source session")
+        assert call_with("workbox", "fleet-stop") == ""
+    }
+}
+
+/// One refused or incomplete move. `reaches` is the last step on the target that must have run.
+struct Refusal { why: str, code: u8 = 1, agents: str = "", facts: str = "", source: u8 = 0, prep: u8 = 0, start: u8 = 0, stop: u8 = 0, again: str = "", reaches: str = "" }
+
+fn check_refusals(all: Vec<Refusal>, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Net, std.sys.Signals, std.tasks.Tasks, std.os.Libc, std.sys.Env, Exec, Seen, Script, std.test.Asserts }
+    fails { std.Malformed, std.sys.IoError } {
+    three_hosts()?
+    for r in all {
+        let agents = if r.agents.is_empty() { agent_as("done") } else { r.agents.clone() }
+        let w = move_world(agents)
+        if !r.facts.is_empty() || r.source != 0 { w.on(["workbox", "fleet-git-source"], said(r.source, r.facts, "")) }
+        if r.prep != 0 { w.on(["studio", "fleet-target-prep"], said(r.prep, "", "fatal: \x1b[2Jgone\n")) }
+        if r.start != 0 { w.on(["studio", "fleet-start"], said(r.start, "", "")) }
+        if r.stop != 0 { w.on(["workbox", "fleet-stop"], said(r.stop, "", "")) }
+        if !r.again.is_empty() {
+            w.on(["workbox", "fleet-agents"], said(0, r.again, ""))
+            w.once(["workbox", "fleet-agents"], said(0, agents, ""))
+        }
+        Script.become(w)
+        let got = fleet(args)?
+        std.test.assert_eq("${r.why}: exit", got.code, r.code)
+        if !got.err.contains(r.why) { std.test.assert_eq("message", got.err, r.why) }
+        std.test.assert_eq("${r.why}: escapes", got.err.contains("\x1b"), false)
+        std.test.assert_eq("${r.why}: moved", got.out.contains("fleet: moved"), false)
+        let steps = steps_run()
+        if r.stop == 0 { std.test.assert_eq("${r.why}: stop", steps.contains("workbox fleet-stop"), false) }
+        std.test.assert_eq("${r.why}: prepared", steps.contains("studio fleet-target-prep"), !r.reaches.is_empty())
+        std.test.assert_eq("${r.why}: started", steps.contains("studio fleet-start"), r.reaches == "start")
+    }
+}
+
+test "a move that cannot be made is refused before the target is touched" {
+    let done = agent_as("done")
+    let first = done[1..done.len() - 1].clone()
+    let second = first.replace("pane-4", "pane-5").replace("%4", "%5")
+    let facts = SOURCE_FACTS
+    let cases: Vec<Refusal> = [
+        Refusal { why: "--force", agents: agent_as("running") },
+        Refusal { why: "no agent has reported", agents: "[]" },
+        Refusal { why: "has 2 agents", agents: "[$first,$second]" },
+        Refusal { why: "no known resume command", agents: done.replace("\"agent\":\"claude\"", "\"agent\":\"pi\"") },
+        Refusal { why: "has no cwd", agents: done.replace("\"cwd\":\"/home/dev/src/app\",", "") },
+        Refusal { why: "is not inside the checkout", agents: done.replace("\"cwd\":\"/home/dev/src/app\"", "\"cwd\":\"/home/dev/other\"") },
+        Refusal { why: "not a plain absolute path", agents: done.replace("\"agent\":\"claude\"", "\"agent\":\"codex\"").replace("/home/dev/.claude/projects/-home-dev-src-app/abc.jsonl", "/home/dev/.codex/../.ssh/authorized_keys") },
+        Refusal { why: "no longer exists", source: 10 },
+        Refusal { why: "not a git repository", source: 11 },
+        Refusal { why: "uncommitted", source: 12 },
+        Refusal { why: "not on a branch", source: 13 },
+        Refusal { why: "no upstream", source: 14 },
+        Refusal { why: "not pushed", source: 15 },
+        Refusal { why: "outside the home directory", facts: facts.replace("top=/home/dev/src/app", "top=/srv/app") },
+        Refusal { why: "not a plain absolute path", facts: facts.replace("top=/home/dev/src/app", "top=/home/dev/../../srv/app") },
+        Refusal { why: "reported top more than once", facts: "${facts}top=/home/dev/elsewhere\n" },
+        Refusal { why: "option-like", facts: facts.replace("url=git@example.test:dev/app.git", "url=--upload-pack=touch") },
+        Refusal { why: "cannot be sent to a remote shell", code: 2, facts: facts.replace("dev/app.git", "\x1b[2J.git") },
+    ]
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(World {}) } { check_refusals(cases, ["move", "workbox", "agents", "studio"])? }
+}
+
+test "a move that fails part way says what is running where, and leaves the source alone" {
+    let done = agent_as("done")
+    let first = done[1..done.len() - 1].clone()
+    let second = first.replace("pane-4", "pane-5").replace("%4", "%5")
+    let cases: Vec<Refusal> = [
+        Refusal { why: "git is not installed", prep: 21, reaches: "prep" },
+        Refusal { why: "tmux is not installed", prep: 22, reaches: "prep" },
+        Refusal { why: "already exists", prep: 23, reaches: "prep" },
+        Refusal { why: "uncommitted changes", prep: 25, reaches: "prep" },
+        Refusal { why: "git fetch failed", prep: 26, reaches: "prep" },
+        Refusal { why: "git clone failed: fatal: ?[2Jgone", prep: 28, reaches: "prep" },
+        Refusal { why: "diverged", prep: 30, reaches: "prep" },
+        Refusal { why: "does not contain the commit", prep: 31, reaches: "prep" },
+        Refusal { why: "exited right away", start: 41, reaches: "start" },
+        Refusal { why: "may already be running on studio", start: 255, reaches: "start" },
+        Refusal { why: "could not end the source session", code: 3, stop: 1, reaches: "start" },
+        Refusal { why: "reported activity", code: 3, again: done.replace("\"updated_at\":1", "\"updated_at\":2"), reaches: "start" },
+        Refusal { why: "no longer in session agents", code: 3, again: done.replace("\"tmux_session\":\"agents\"", "\"tmux_session\":\"renamed\""), reaches: "start" },
+        Refusal { why: "", code: 3, again: "[]", reaches: "start" },
+        Refusal { why: "", code: 3, again: "[$first,$second]", reaches: "start" },
+        Refusal { why: "", code: 3, again: "[$second]", reaches: "start" },
+        Refusal { why: "", code: 3, again: done.replace("abc", "changed"), reaches: "start" },
+        Refusal { why: "", code: 3, again: done.replace("done", "gone"), reaches: "start" },
+        Refusal { why: "", code: 3, again: done.replace("%4", "%8"), reaches: "start" },
+        Refusal { why: "", code: 3, again: done.replace("\"tmux_server\":101", "\"tmux_server\":102"), reaches: "start" },
+    ]
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(World {}) } {
+        check_refusals(cases, ["move", "workbox", "agents", "studio"])?
+        check_refusals([Refusal { why: "is still", code: 3, agents: agent_as("running"), reaches: "start" }], ["move", "workbox", "agents", "studio", "--force"])?
+    }
+}
+
+test "a move to the same machine under another name is refused" {
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move_world(agent_as("done"))) } {
+        three_hosts()?
+        assert fleet(["move", "workbox", "agents", "dev"])?.code == 2
+        assert Seen.calls().is_empty()
+    }
+}
+
+test "a transcript that did not arrive whole is thrown away, and the failing side is named" {
+    let w = move_world(agent_as("done"))
+    w.relayed = Relayed { from: RelaySide { code: .Some(1), stderr: "cat: abc.jsonl: No such file or directory\n" }, to: RelaySide { code: .None, stderr: "" } }
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move w) } {
+        three_hosts()?
+        let got = fleet(["move", "workbox", "agents", "studio"])?
+        assert got.code == 1
+        assert got.err.contains("reading the source failed")
+        assert got.err.contains("No such file or directory")
+        let steps = steps_run()
+        assert steps.contains("studio fleet-transcript-discard")
+        assert !steps.contains("studio fleet-transcript-commit")
+        assert !steps.contains("studio fleet-start")
+    }
+}
+
+test "paths move between home directories, and only plain ones" {
+    assert rehome("/home/dev/src/app", "/home/dev", "/Users/dev") == Option.Some("/Users/dev/src/app")
+    assert rehome("/home/developer/x", "/home/dev", "/Users/dev") is .None
+    assert rehome("/srv/app", "/home/dev", "/Users/dev") is .None
+    for good in ["/a", "/a/b.c"] { assert is_plain_absolute(good) }
+    for bad in ["", "a/b", "/a/../b", "/a/./b", "/a//b"] { assert !is_plain_absolute(bad) }
+    assert claude_project_slug("/Users/dev/my.app_x") == "-Users-dev-my-app-x"
+}
+
+fn moved_transcript(agent: str, path: str) -> Option<str> { target_transcript(agent, path, "/home/dev", "/Users/dev", "/Users/dev/src/app") }
+
+test "each agent keeps its transcript where it will look for it" {
+    assert moved_transcript("claude", "/home/dev/.claude/projects/-home-dev-src-app/abc.jsonl") == Option.Some("/Users/dev/.claude/projects/-Users-dev-src-app/abc.jsonl")
+    assert moved_transcript("codex", "/home/dev/.codex/sessions/2026/a.jsonl") == Option.Some("/Users/dev/.codex/sessions/2026/a.jsonl")
+    assert moved_transcript("codex", "/var/tmp/a.jsonl") is .None
+}

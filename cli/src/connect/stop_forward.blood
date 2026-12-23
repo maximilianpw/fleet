@@ -1,0 +1,58 @@
+/// `fleet forward delete`. A PID someone typed is never enough to signal: it is looked up again
+/// immediately before each signal.
+namespace fleet
+
+/// Checks every PID before the first signal and each one again immediately before its own.
+pub fn stop_forwards(c: Config, pids: Vec<u32>) -> Vec<u32> needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Net } fails { Error } {
+    let seen = forward_rows(list_processes()?)
+    for pid in pids { check_stoppable(c, pid, seen)? }
+    let stopped: Vec<u32> = []
+    for pid in pids {
+        try {
+            check_stoppable(c, pid, forward_rows(list_processes()?))?
+            kill_forward(pid)?
+        } catch {
+            e => {
+                let done = ""
+                for p in stopped { done.push("${stopped_message(p)}\n") }
+                fail .Status { code: e.exit_code(), message: "$done${e.message()}" }
+            },
+        }
+        stopped.push(pid)
+    }
+    stopped
+}
+
+priv fn check_stoppable(c: Config, pid: u32, rows: Vec<ForwardRow>) needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Net } fails { Error } {
+    let found = false
+    for row in rows {
+        if row.pid != pid { continue }
+        found = true
+        match forward_owner(c, pid, row.local_port) {
+            .Unmanaged => (),
+            .Managed(port) => fail .Failed("fleet: PID $pid is a managed tunnel; use fleet tunnel pause $port instead of deleting it"),
+            .Unclear => fail .Failed("fleet: refuse to delete PID $pid: managed tunnel ownership could not be established"),
+        }
+    }
+    if !found { fail .Failed("fleet: PID $pid is not an active SSH local forward") }
+}
+
+/// Who owns a forward. `Unclear` is its own answer: treating it as unmanaged would kill a tunnel
+/// that launchd restarts, and treating it as managed would name the wrong one.
+@derive(Eq)
+pub enum Owner { Unmanaged, Managed { port: Port }, Unclear }
+
+pub fn parse_pids(raw: Vec<str>) -> Vec<u32> fails { Error } {
+    if raw.is_empty() { fail .Invalid("fleet: expected one or more forward PIDs") }
+    let pids: Vec<u32> = []
+    for token in raw { pids.push(parse_u32(token) ?? fail Error.Invalid("fleet: forward PID must be numeric: $token")) }
+    pids
+}
+
+/// Through `kill` on PATH, like every other tool Fleet uses.
+pub fn kill_forward(pid: u32) needs { Exec } fails { Error } {
+    let reply = run_tool(["kill", "$pid"], "stop an SSH forward")?
+    if !reply.success() { fail .Failed("fleet: failed to stop SSH forward process $pid") }
+}
+
+pub fn stopped_message(pid: u32) -> str { "fleet: stopped SSH forward process $pid" }

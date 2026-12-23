@@ -1,0 +1,37 @@
+/// `fleet repos compare`: checkouts of the same repository, grouped.
+namespace fleet
+
+@derive(Eq)
+pub struct RepoGroup { pub origin: str, pub comparison: str, pub members: Vec<ReadCheckout> }
+
+@derive(Eq)
+pub struct ReadCheckout { pub host: str, pub path: str, pub git: GitState }
+
+/// Groups by origin only. A directory name, or an origin that could not be read, proves nothing.
+pub fn compare_repos(c: Config, hosts: Vec<HostScan>) -> Vec<RepoGroup> {
+    let by_origin: Map<str, Vec<ReadCheckout>> = Map.new()
+    for x in read_checkouts(hosts) {
+        if x.git.origin.contains("/") { by_origin.push_entry(canonical_origin(c, x.git.origin), x.clone()) }
+    }
+    let out: Vec<RepoGroup> = []
+    for origin in sorted_keys(by_origin) {
+        let members = by_origin.get_cloned(origin) ?? []
+        let comparison = if members.len() == 1 { "single" }
+            else if members.find_index({ x => x.git.head.is_none() }).is_some() { "incomplete" }
+            else if members.find_index({ x => x.git.head != members[0].git.head }).is_none() { "same_head" }
+            else { "different_heads" }
+        out.push(RepoGroup { origin: origin.clone(), comparison, members })
+    }
+    out
+}
+
+pub fn read_checkouts(hosts: Vec<HostScan>) -> Vec<ReadCheckout> {
+    let out: Vec<ReadCheckout> = []
+    for h in hosts {
+        let .Scanned(found) = h.scan else { continue }
+        for x in found.checkouts {
+            if x.git is .Read(git) { out.push(ReadCheckout { host: h.host.clone(), path: x.path.clone(), git: git.clone() }) }
+        }
+    }
+    out
+}

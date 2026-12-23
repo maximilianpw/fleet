@@ -1,0 +1,31 @@
+/// `fleet workflow`: named lists of commands in a TOML file, each run as one background job.
+namespace fleet
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkflowFile { workflows: Map<str, Vec<Vec<str>>> }
+
+pub fn run_workflow(command: WorkflowCommand, file: str, json: bool)
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, .. } => fail .Failed("fleet: cannot read $file: ${kind.message()}"),
+        _ => fail .Failed("fleet: cannot read $file: it is not UTF-8"),
+    }
+    let known = try { decode_toml<WorkflowFile>(text)? } catch { e => fail .Failed("fleet: invalid workflow file: ${e.message()}") }
+    match command {
+        .List => {
+            let counts: Map<str, u64> = Map.new()
+            let out = ""
+            for name in sorted_keys(known.workflows) {
+                let steps = if known.workflows.get_view(name) is .Some(argvs) { argvs.len() } else { 0 }
+                counts.insert(name.clone(), steps)
+                out.push("${printable(name)}  $steps steps\n")
+            }
+            if json { write_line(counts)? } else { write_stdout(out)? }
+        },
+        .Run(name) => {
+            let steps = known.workflows.get_cloned(name) ?? fail Error.Failed("fleet: unknown workflow; use fleet workflow list")
+            start_job(name, steps, json)?
+        },
+    }
+}

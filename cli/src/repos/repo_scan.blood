@@ -1,0 +1,73 @@
+/// Asks each host for its checkouts and reads the answer.
+namespace fleet
+
+const MAX_DIRECTORIES: u64 = 256
+
+pub fn scan_hosts(c: Config, names: Vec<str>, where: Option<str>, roots: Vec<str>, view: RepoView) -> Vec<HostScan>
+    needs { Exec, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    validate_repo_roots(roots)?
+    let filter = Filter.parse_optional(where)?
+    let presence = presence_of_all(c, read_tailnet())
+    let hosts: Vec<Resolved> = []
+    for name in select_hosts(c, names, filter, presence)? { hosts.push(c.require(name)?) }
+    let r = Remote.open()
+    std.tasks.for_n_bounded(hosts.len(), FAN_OUT, { i =>
+        let h = hosts[i].clone()
+        let paths = if roots.is_empty() { h.host.repo_roots.clone() } else { roots.clone() }
+        let offline = !h.is_local && presence.get_view(h.host.name) is .Some(.Offline(_))
+        let scan: Scan = if paths.is_empty() { .Unconfigured }
+            else if offline { .Offline }
+            else { read_scan(r.run(Endpoint.of(h), scan_script(paths, view)), h.is_local) }
+        HostScan { host: h.host.name.clone(), scan }
+    })
+}
+
+priv fn scan_script(roots: Vec<str>, view: RepoView) -> str {
+    let mode = match view { .Checkout(true) => "verify", .Checkout(false) => "exact", _ => "scan" }
+    let args = std.text.join([sh_quote(std.text.strip_suffix(root, "/") ?? root) for root in roots], " ")
+    remote_script("fleet-repos", "limit=$MAX_DIRECTORIES; mode=$mode; set -- $args;\n$REPO_COMMON\n$REPO_WORKTREE\n$REPO_SCAN")
+}
+
+pub fn read_scan(reply: Reply, is_local: bool) -> Scan {
+    if reply.timed_out { return parse_scan(reply.stdout, true) ?? Scan.Timeout }
+    if !is_local && reply.code == 255 { return if ssh_failure(reply.stderr) is .Auth { .Auth } else { .Unreachable } }
+    if !reply.success() { return .ProbeFailed }
+    if reply.stdout == "no_git\n" { return .NoGit }
+    parse_scan(reply.stdout, false) ?? Scan.ProbeFailed
+}
+
+/// `.None` for anything the script would not print. Only a deadline excuses a missing end, and
+/// then the torn last line is dropped and the checkout it was about is marked as timed out.
+priv fn parse_scan(stdout: str, timed_out: bool) -> Option<Scan> {
+    let all = std.text.strip_prefix(stdout, "fleet-repos\n") ?? return .None
+    let body = if timed_out {
+        (rsplit_once(all, "\n") ?? ("", "")).0
+    } else {
+        let kept = std.text.strip_suffix(all, "end\n") ?? return .None
+        std.text.strip_suffix(kept, "\n") ?? ""
+    }
+    let found = ScanFound { truncated_roots: [], unavailable_roots: [], timed_out, checkouts: [] }
+    if body.is_empty() { return .Some(.Scanned(found)) }
+    let lines = body.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let (kind, path) = split_once(lines[i], " ") ?? return .None
+        i += 1
+        if !path.starts_with("/") || path.contains("//") { return .None }
+        match kind {
+            "unavailable" => found.unavailable_roots.push(path.clone()),
+            "truncated" => found.truncated_roots.push(path.clone()),
+            "path" => {
+                if i >= lines.len() && !timed_out { return .None }
+                let git = parse_git(lines.get_cloned(i) ?? "timeout") ?? return .None
+                i += 1
+                if found.checkouts.find_index({ x => x.path == path }).is_none() {
+                    found.checkouts.push(Checkout { path: path.clone(), git, details: .None })
+                }
+            },
+            _ => return .None,
+        }
+    }
+    found.checkouts.sort_by_key({ x => x.path.clone() })
+    .Some(.Scanned(found))
+}

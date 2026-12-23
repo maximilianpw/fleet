@@ -1,0 +1,79 @@
+/// `fleet hook`: how an agent reports. A hook must never block its agent, so every error exits 1
+/// and never 2, which Claude Code reads as "block the tool call".
+namespace fleet
+
+priv fn report_from_hook(args: Vec<str>)
+    needs { Exec, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let asked_help = args.contains("-h") || args.contains("--help")
+    try { run_hook(parse_hook(args)?)? } catch {
+        e => {
+            if asked_help && e.message() == HOOK_USAGE { return write_stdout("$HOOK_USAGE\n")? }
+            fail e.clone()
+        },
+    }
+}
+
+pub fn run_hook(hook: Hook) needs { Exec, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let report = hook.report.clone()
+    if hook.from_json {
+        let state: Option<AgentState> = match hook.verb { .Set(s) => .Some(s), .Clear => .None }
+        merge_payload(mut report, state, read_stdin())
+    }
+    let dir = agent_state_dir()?
+    let pane = std.sys.Env.var_non_empty("TMUX_PANE")
+    match hook.verb {
+        .Set(state) => {
+            let seat = Seat { pane: pane.clone(), cwd: (try std.sys.cwd()).ok() }
+            if pane is .Some(id) && pane_identity(id) is .Some((server, session)) {
+                seat.server = .Some(server)
+                seat.session = .Some(session.clone())
+            }
+            let _ = set_record(dir, state, report, seat, now_secs())?
+        },
+        .Clear => {
+            if hook.from_json && report.session_id.is_none() { fail bad_hook("missing hook session_id for clear") }
+            clear_record(dir, pane, report.session_id, report.agent)?
+        },
+    }
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } {
+    let bytes = (try std.sys.Stdio.read_all_bytes(16_777_216)).ok() ?? return ""
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Fills what the flags left unset. A payload Fleet does not understand is ignored: an agent
+/// that changes its schema must not start failing its own hooks.
+pub fn merge_payload(mut report: Report, state: Option<AgentState>, payload: str) {
+    let .Ok(body) = try std.json.Value.parse(payload) else { return }
+    if report.session_id.is_none() { report.session_id = payload_text(body, "session_id") }
+    if report.transcript.is_none() { report.transcript = payload_text(body, "transcript_path") }
+    if report.cwd.is_none() { report.cwd = payload_text(body, "cwd") }
+    match state {
+        .Some(.Running) => if report.task.is_none() { report.task = payload_text(body, "prompt") },
+        .Some(.NeedsInput) => if report.request.is_none() {
+            report.request = payload_text(body, "message")
+            if report.request.is_none() && payload_text(body, "tool_name") is .Some(tool) {
+                report.request = .Some("permission: $tool")
+            }
+        },
+        .Some(.Done) | .Some(.Idle) => if report.message.is_none() {
+            report.message = payload_text(body, "last_assistant_message")
+        },
+        _ => (),
+    }
+}
+
+priv fn payload_text(body: std.json.Value, key: str) -> Option<str> {
+    let value = body.get_view(key) ?? return .None
+    let text = value.as_str() ?? return .None
+    if text.trim().is_empty() { .None } else { .Some(text) }
+}
+
+priv fn pane_identity(pane: str) -> Option<(u32, str)> needs { Exec } {
+    let reply = ask_tmux(["display-message", "-p", "-t", pane.clone(), r"#{pid} #{session_name}"]) ?? return .None
+    if !reply.success() { return .None }
+    let (server, session) = split_once(reply.stdout.trim(), " ") ?? return .None
+    let pid = parse_u32(server) ?? return .None
+    if session.is_empty() { .None } else { .Some((pid, session)) }
+}

@@ -1,0 +1,18 @@
+/// When an old result still counts.
+namespace fleet
+
+fn tree_of(revision: str, changed: u64, print: Option<str>) -> Option<TreeState> {
+    .Some(TreeState { revision: .Some(revision.clone()), changed: .Some(changed), fingerprint: print.clone() })
+}
+
+test "a result counts only for the checkout it was made in" {
+    let then = tree_of("r1", 1, .Some("aaaa"))
+    for (now, says) in [
+        (then.clone(), "same checkout"),
+        (tree_of("r1", 1, .Some("bbbb")), "stale after edits"),
+        (tree_of("r2", 0, .Some("aaaa")), "stale after edits"),
+        (tree_of("r1", 1, .Some("aaaaaaaa")), "unverified checkout"),
+        (Option.None, "unverified checkout"),
+    ] { std.test.assert_eq(says, evidence(now, then), says) }
+    assert evidence(tree_of("r1", 0, .None), tree_of("r1", 0, .None)) == "unverified checkout"
+}

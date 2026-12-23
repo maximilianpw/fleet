@@ -1,0 +1,23 @@
+/// Writing to stdout, as text or JSON.
+namespace fleet
+
+/// A closed or full stdout is a failure, so `fleet status | head -0` cannot look like success.
+pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(text)? } catch {
+        std.sys.IoError { kind, .. } => fail .Failed("fleet: failed to write output: ${kind.message()}"),
+    }
+}
+
+pub fn pretty<T: std.Json>(value: T) -> str {
+    let compact = std.json.encode(value)
+    "${std.json.format_pretty(compact) ?? compact}\n"
+}
+
+pub fn write_line<T: std.Json>(value: T) needs { std.sys.Stdio } fails { Error } {
+    write_stdout("${std.json.encode(value)}\n")?
+}
+
+/// One object with the keys of both. Each argument is an encoded, non-empty object.
+pub fn merge_objects(a: str, b: str) -> str { "${a[..a.len() - 1]},${b[1..]}" }
+
+pub fn json_array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }

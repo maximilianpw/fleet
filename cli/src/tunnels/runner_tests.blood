@@ -1,0 +1,95 @@
+namespace fleet
+
+fn write_program(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "#!/bin/sh\n$script\n")?
+}
+
+struct Ran { status: u8, starts: u64, notes: str, seconds: f64 }
+
+/// Runs the runner with these two programs until one of them signals it. `starts` counts ssh,
+/// and `HERE` in either script is the directory of this run.
+fn run_with(dir: str, ssh: str, lsof: str) -> Ran
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, Error, std.Malformed } {
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    let starts = std.path.join(dir, "starts")
+    write_program(std.path.join(dir, "ssh"), "echo $$ >>$starts; n=$$(wc -l <$starts)\n${ssh.replace("HERE", dir)}")?
+    if !lsof.is_empty() { write_program(std.path.join(dir, "lsof"), lsof.replace("HERE", dir))? }
+    let before = std.sys.Stdio.CaptureControl.stderr_text()?.len()
+    let from = std.sys.Clock.now()
+    let status = run_tunnel(RunnerJob { port: Port.parse("3000")?, ssh_args: ["-N", "a b"] }, RunnerSetup {
+        startup: std.time.millis(150), check: std.time.millis(400), retry: std.time.millis(100),
+        ssh: std.path.join(dir, "ssh"), lsof: std.path.join(dir, "lsof"),
+    })?
+    let seconds = (std.sys.Clock.now() - from).to_f64() / 1e9
+    let pids: Vec<str> = [l.clone() for l in std.sys.Fs.read_text(starts)?.lines()]
+    for pid in pids { assert (try std.sys.Process.kill(parse_decimal(pid) ?? 0, 0)) is .Err(_) }
+    let notes = std.sys.Stdio.CaptureControl.stderr_text()?
+    Ran { status, starts: pids.len(), notes: notes[before..].clone(), seconds }
+}
+
+test "the runner restarts ssh, checks its listener, and ends with its signal" {
+    provide {
+        std.sys.SystemProcess, std.sys.ProcSys, std.sys.Signals.Live, std.sys.Stdio.Capture, std.sys.Clock.Live,
+        std.sys.SystemFs, std.sys.SystemEnv,
+    } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-runner")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+
+        let failed = run_with(scratch.join("failed")?, "[ $$n = 3 ] && { kill -TERM $$PPID; exec sleep 9; }; exit 255", "exit 0")?
+        assert failed.status == 143
+        assert failed.starts == 3
+        assert failed.notes == "fleet-tunnel-runner: ssh exited with status 255; retrying\n".repeat(2)
+
+        let healthy = run_with(scratch.join("healthy")?, r#"echo "$@" >HERE/args; (sleep 0.6; kill -INT $PPID) & exec sleep 9"#, r#"echo "$@" >HERE/lsof-args; exit 0"#)?
+        assert healthy.status == 130
+        assert healthy.starts == 1
+        assert healthy.notes.is_empty()
+        assert std.sys.Fs.read_text(scratch.join("healthy/args")?)? == "-N a b\n"
+        assert std.sys.Fs.read_text(scratch.join("healthy/lsof-args")?)?.contains(" -iTCP@127.0.0.1:3000 -sTCP:LISTEN -t")
+
+        let elsewhere = run_with(scratch.join("elsewhere")?, "[ $$n = 2 ] && kill -TERM $$PPID; exec sleep 9", "exit 1")?
+        assert elsewhere.status == 143
+        assert elsewhere.starts == 2
+        assert elsewhere.notes == "fleet-tunnel-runner: ssh did not own the expected listener; retrying\n"
+
+        let stuck = run_with(scratch.join("stuck")?, "[ $$n = 2 ] && kill -TERM $$PPID; exec sleep 9", "exec sleep 9")?
+        assert stuck.starts == 2
+        assert stuck.seconds < 3.0
+
+        let during_check = run_with(scratch.join("during")?, "exec sleep 9", "kill -TERM $$PPID; exec sleep 9")?
+        assert during_check.status == 143
+        assert during_check.starts == 1
+
+        let uncheckable = run_with(scratch.join("uncheckable")?, "(sleep 0.6; kill -TERM $$PPID) & exec sleep 9", "")?
+        assert uncheckable.starts == 1
+        assert uncheckable.notes.contains("keeping ssh without it")
+
+        let backing_off = run_with(scratch.join("backoff")?, "p=$$PPID; (sleep 0.05; kill -TERM $$p) >/dev/null 2>&1 & exit 0", "exit 0")?
+        assert backing_off.status == 143
+        assert backing_off.starts == 1
+    }
+}
+
+test "a missing ssh is retried, because a new package may be on its way" {
+    provide { std.sys.SystemProcess, std.sys.ProcSys, std.sys.Signals.Live, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let signals = std.sys.Signals.open([.Usr2])?
+        defer { let _ = try signals.close() }
+        let setup = RunnerSetup { ssh: "/nonexistent/ssh" }
+        assert run_ssh_once(RunnerJob { port: Port.parse("3000")?, ssh_args: [] }, setup, signals) is .None
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.starts_with("fleet-tunnel-runner: failed to spawn ssh")
+    }
+}
+
+test "the runner's arguments are a port, then ssh's own" {
+    let job = parse_runner(["3000", "-N", "--", "box"])?
+    assert job.port.number() == 3000
+    assert job.ssh_args == ["-N", "--", "box"]
+    for bad in ["", "0", "65536", "abc", "-1", " 3000"] { assert message_of(try parse_runner([bad.clone()])).starts_with("2 ") }
+    assert message_of(try parse_runner([])) == "2 fleet-tunnel-runner: local port required"
+    let setup = RunnerSetup {}
+    assert setup.startup == std.time.seconds(45)
+    assert setup.retry == std.time.seconds(30)
+}

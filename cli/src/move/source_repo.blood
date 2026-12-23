@@ -1,0 +1,72 @@
+/// Step 1: the source checkout must be clean and pushed.
+namespace fleet
+
+@derive(Eq)
+pub struct SourceRepo {
+    pub top: str
+    pub branch: str
+    pub remote: str
+    /// The branch's name on `remote`, which may differ from `branch`.
+    pub upstream: str
+    pub head: str
+    pub url: str
+    pub home: str
+}
+
+/// `$cwd`
+const SOURCE_REPO: str = r#"cd "$cwd" || exit 10; top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 11; [ -z "$(git status --porcelain)" ] || exit 12; branch=$(git symbolic-ref --short -q HEAD) || exit 13; git rev-parse -q --verify @{u} >/dev/null 2>&1 || exit 14; remote=$(git config --get "branch.$branch.remote") || exit 14; merge=$(git config --get "branch.$branch.merge") || exit 14; url=$(git remote get-url "$remote" 2>/dev/null) || exit 14; head=$(git rev-parse HEAD); [ "$head" = "$(git rev-parse @{u})" ] || exit 15; echo "top=$top"; echo "branch=$branch"; echo "remote=$remote"; echo "upstream=${merge#refs/heads/}"; echo "head=$head"; echo "url=$url"; echo "home=$HOME""#
+
+pub fn source_repo_script(cwd: str) -> str { remote_script("fleet-git-source", "${shell_vars([("cwd", cwd.clone())])}$SOURCE_REPO") }
+
+priv fn source_repo_failure(code: u8) -> str {
+    match code {
+        10 => "the agent's working directory no longer exists",
+        11 => "the agent's working directory is not a git repository",
+        12 => "the checkout has uncommitted or untracked changes; commit and push first",
+        13 => "the checkout is not on a branch",
+        14 => "the branch has no upstream on a remote; push it first",
+        15 => "the branch is not pushed (HEAD differs from its upstream); push first",
+        _ => "checking the source checkout failed",
+    }
+}
+
+priv fn read_source_repo(s: Side, cwd: str, r: Remote) -> SourceRepo needs { Exec } fails { Error } {
+    let reply = r.run(s.at, source_repo_script(cwd))
+    if !reply.success() { fail reply_failed(s.name, reply, source_repo_failure(reply.code)) }
+    let facts = try { parse_facts(reply.stdout)? } catch { e => fail step_failed(s.name, "the source checkout ${e.message()}") }
+    let values: Vec<str> = []
+    for key in ["top", "branch", "remote", "upstream", "head", "url", "home"] {
+        let value = facts.get_cloned(key) ?? ""
+        if value.is_empty() { fail reply_failed(s.name, reply, "the source checkout did not report its branch, upstream, commit, and home") }
+        validate_script_value(value)?
+        // Git on the target would read a leading `-` as an option.
+        if value.starts_with("-") { fail step_failed(s.name, "the source checkout reported an option-like git value: ${printable(value)}") }
+        values.push(value)
+    }
+    let repo = SourceRepo {
+        top: values[0].clone(), branch: values[1].clone(), remote: values[2].clone(), upstream: values[3].clone()
+        head: values[4].clone(), url: values[5].clone(), home: values[6].clone()
+    }
+    for path in [repo.top.clone(), repo.home.clone()] {
+        if !is_plain_absolute(path) {
+            fail step_failed(s.name, "the source checkout reported a path that is not a plain absolute path: ${printable(path)}")
+        }
+    }
+    if repo.head.find_byte_from(0, { b => !std.text.is_ascii_hexdigit(b) }).is_some() {
+        fail step_failed(s.name, "the source checkout reported an invalid commit: ${printable(repo.head)}")
+    }
+    repo
+}
+
+/// `key=value` lines. A repeated key is refused, because the host's own output could then
+/// override a value that was already checked.
+pub fn parse_facts(stdout: str) -> Map<str, str> fails { Error } {
+    let out: Map<str, str> = Map.new()
+    for line in stdout.lines() {
+        let .Some((raw, value)) = split_once(line, "=") else { continue }
+        let key = raw.trim()
+        if out.contains(key) { fail .Failed("reported ${printable(key)} more than once") }
+        out.insert(key, value.clone())
+    }
+    out
+}

@@ -91,7 +91,7 @@ Use `--file PATH` for a different file. Fleet never searches parent directories.
 Listing reads the file without executing it. Each array is an executable and
 its arguments. Steps run in order in the launching directory, each with a
 fresh process, until one fails. One job records the workflow's result.
-This repository supplies `rust` plus Linux `ui` and `quota` workflows.
+This repository supplies `cli` plus Linux `ui` and `quota` workflows.
 
 ## Hand off a checkout
 
@@ -112,5 +112,6 @@ Ignored files, environment changes, or edits later undone can escape this
 check. A match is evidence about the checkout, never a guarantee. Without
 Git, Fleet can report the last JJ commit using `--ignore-working-copy`.
 A changed commit makes older evidence stale. An unchanged JJ snapshot or
-failed probe leaves the working tree unverified. Re-run checks if in
+failed probe leaves the working tree unverified. So does a job recorded by
+Fleet 1.1 or older, which computed fingerprints differently. Re-run checks if in
 doubt.

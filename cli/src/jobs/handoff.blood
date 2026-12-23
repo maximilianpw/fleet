@@ -1,0 +1,50 @@
+/// `fleet handoff`.
+namespace fleet
+
+@derive(std.Json)
+priv struct Handoff {
+    cwd: str
+    checkout: Option<TreeState>
+    goal: Option<str>
+    constraints: Vec<str>
+    jobs: Vec<str>
+    next: Option<str>
+}
+
+pub fn print_handoff(goal: Option<str>, constraints: Vec<str>, next: Option<str>, json: bool)
+    needs { Exec, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let cwd = try { std.sys.cwd()? } catch { e => fail io_failed("cannot read the current directory", e) }
+    let checkout = current_tree(cwd)
+    let now = now_ms()
+    let jobs: Vec<str> = []
+    for job in list_jobs(jobs_root()?)? {
+        if job.cwd != cwd || jobs.len() == 10 { continue }
+        jobs.push("${job.id} · ${printable(job.name)} · ${job.detail(now)} · ${evidence(checkout, job.checkout)}")
+    }
+    let handoff = Handoff { cwd, checkout, goal: goal.clone(), constraints: constraints.clone(), jobs, next: next.clone() }
+    if json { write_line(handoff)? } else { write_stdout(render_handoff(handoff))? }
+}
+
+priv fn render_handoff(h: Handoff) -> str {
+    let out = "# Handoff\n\n## Goal\n${printable(h.goal ?? "[Describe the goal]")}\n\n## Constraints\n"
+    for item in h.constraints { out.push("- ${printable(item)}\n") }
+    out.push("\n## Workspace\n${printable(h.cwd)}\n")
+    match h.checkout {
+        .Some(TreeState { revision: .Some(revision), changed, .. }) => out.push("Git ${printable(revision)} · ${changed ?? 0} changed paths\n"),
+        .Some(TreeState { jj_commit: .Some(commit), .. }) => out.push("JJ $commit · last snapshot only, working tree unverified\n"),
+        _ => out.push("Revision unknown\n"),
+    }
+    out.push("\n## Recent jobs in this directory\n")
+    if h.jobs.is_empty() { out.push("No recorded jobs.\n") }
+    for note in h.jobs { out.push("- $note\n") }
+    out.push("\n## Next\n${printable(h.next ?? "[Next action or open question]")}\n")
+    out
+}
+
+pub fn evidence(now: Option<TreeState>, then: Option<TreeState>) -> str {
+    let .Some(a) = now else { return "unverified checkout" }
+    let .Some(b) = then else { return "unverified checkout" }
+    // Fleet 1.1 and older hashed differently, in 16 digits.
+    if a.fingerprint.is_some() && b.fingerprint.is_some() && (a.fingerprint ?? "").len() != (b.fingerprint ?? "").len() { return "unverified checkout" }
+    if a != b { "stale after edits" } else if a.fingerprint.is_some() { "same checkout" } else { "unverified checkout" }
+}

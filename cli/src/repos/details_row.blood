@@ -1,0 +1,104 @@
+/// Reads the line of details a host prints for one checkout.
+namespace fleet
+
+pub fn parse_details(row: str, detail: Detail) -> Option<Details> {
+    let changes: Option<Changes> = .None
+    let found = Inspection {}
+    let files: Vec<FileChange> = []
+    let has_history = false
+    for line in row.split("\n") {
+        let (tag, value) = split_once(line, " ") ?? (line.clone(), "")
+        match tag {
+            "file" => {
+                if !(detail is .Files) || files.len() >= 128 { return .None }
+                let (xy, raw) = split_once(value, " ") ?? return .None
+                if xy.len() != 2 || xy.find_byte_from(0, { b => !is_status_letter(b) }).is_some() { return .None }
+                files.push(FileChange { xy, path: decode_git_path(raw) ?? return .None })
+            },
+            "counts" => {
+                let n: Vec<u64> = []
+                for word in value.split(" ") { n.push(parse_decimal(word) ?? return .None) }
+                if n.len() != 5 { return .None }
+                changes = .Some(Changes {
+                    staged: n[0], unstaged: n[1], conflicts: n[2], untracked: n[3], truncated: n[4] != 0
+                    files: if detail is .Files { .Some(files.clone()) } else { Option.None }
+                })
+            },
+            "unknown" => (),
+            "operation" => {
+                if !is_git_operation(value) { return .None }
+                found.operations.push(value.clone())
+            },
+            "stashes" => found.repository_stashes = .Some(parse_decimal(value) ?? return .None),
+            "branch" => {
+                if found.branches.len() >= 64 { return .None }
+                found.branches.push(parse_branch(value) ?? return .None)
+            },
+            "branches_truncated" => found.branches_truncated = true,
+            "history" => has_history = true,
+            _ => return .None,
+        }
+    }
+    .Some(Details {
+        matched_via: "origin"
+        risks: if detail is .Inspect && !has_history { ["history_unknown"] } else { [] }
+        changes
+        inspection: if has_history { .Some(found) } else { Option.None }
+    })
+}
+
+/// `name oid upstream tracking`, where the last two may be empty.
+priv fn parse_branch(value: str) -> Option<BranchState> {
+    if value.contains(":") || has_control(value) { return .None }
+    let (name, rest) = split_once(value, " ") ?? return .None
+    let (oid, tail) = split_once(rest, " ") ?? return .None
+    let (upstream, tracking) = split_once(tail, " ") ?? return .None
+    let head = parse_oid(oid) ?? return .None
+    .Some(BranchState {
+        name, head
+        tracking: if upstream.is_empty() { "none" } else if tracking.is_empty() { "matches_cache" } else { tracking }
+        upstream: non_empty(.Some(upstream))
+    })
+}
+
+priv fn is_status_letter(b: u8) -> bool {
+    match b { '.' | 'M' | 'A' | 'D' | 'U' | 'T' | '?' | '!' => true, _ => false }
+}
+
+priv fn is_git_operation(name: str) -> bool {
+    match name {
+        "rebase-merge" | "rebase-apply" | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "BISECT_START" | "sequencer" => true,
+        _ => false,
+    }
+}
+
+/// Git quotes a path with special bytes the way C does. `.None` when the bytes are not UTF-8.
+pub fn decode_git_path(raw: str) -> Option<str> {
+    if !raw.starts_with("\"") { return .Some(raw.clone()) }
+    if raw.len() < 2 || !raw.ends_with("\"") { return .None }
+    let inner: [u8] = raw[1..raw.len() - 1]
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < inner.len {
+        let b = inner[i]
+        i += 1
+        if b != '\\' { out.push_byte(b); continue }
+        if i >= inner.len { return .None }
+        let c = inner[i]
+        i += 1
+        if c >= '0' && c <= '3' {
+            if i + 1 >= inner.len { return .None }
+            let (hi, lo) = (inner[i], inner[i + 1])
+            if hi < '0' || hi > '7' || lo < '0' || lo > '7' { return .None }
+            out.push_byte((c - '0') * 64 + (hi - '0') * 8 + (lo - '0'))
+            i += 2
+            continue
+        }
+        out.push_byte(match c {
+            'a' => 7, 'b' => 8, 't' => 9, 'n' => 10, 'v' => 11, 'f' => 12, 'r' => 13,
+            '"' => '"', '\\' => '\\',
+            _ => return .None,
+        })
+    }
+    (try out.to_str()).ok()
+}

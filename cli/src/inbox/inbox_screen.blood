@@ -1,0 +1,51 @@
+/// `fleet inbox --watch`: what is drawn.
+namespace fleet
+
+pub fn draw_inbox(v: InboxView, inbox: Inbox, log: str, width: u64, height: u64) -> str {
+    let space = if height > 4 { height - 4 } else { 0 }
+    let lines: Vec<(Ink, str)> = []
+    let first: u64 = 0
+    if v.log is .Some(id) {
+        lines.push((.Green, "  Job $id  ·  recent output"))
+        let all: Vec<str> = [l.clone() for l in log.lines()]
+        let room = if space > 0 { space - 1 } else { 0 }
+        for i in (if all.len() > room { all.len() - room } else { 0 })..all.len() { lines.push((.Plain, all[i].clone())) }
+    } else {
+        let group: Option<Urgency> = .None
+        for i in 0..inbox.rows.len() {
+            let row = inbox.rows[i]
+            if group != Option.Some(row.item.group) {
+                group = .Some(row.item.group)
+                lines.push((row.item.group.ink(), "  ${row.item.group.title()}"))
+            }
+            let chosen = i == v.index
+            lines.push((if chosen { .Cyan } else { .Plain }, "${if chosen { "› " } else { "  " }}${inbox_line(row.item)}"))
+            if chosen && lines.len() > space { first = lines.len() - space }
+        }
+        if lines.is_empty() { lines.push((.Plain, "  No local work reported.")) }
+    }
+    let screen: Vec<(Ink, str)> = [(.Cyan, "  FLEET   /   LOCAL INBOX     ${inbox.rows.len()} items")]
+    for i in 0..space { screen.push(if first + i < lines.len() { lines[first + i].clone() } else { (.Plain, "") }) }
+    if height >= 4 {
+        screen.push((.Plain, if v.index < inbox.rows.len() { inbox.rows[v.index].item.directory.clone() } else { "" }))
+        screen.push((.Yellow, if v.message.is_empty() { inbox.warnings.get_cloned(0) ?? "" } else { v.message.clone() }))
+        screen.push((.Cyan, if v.log.is_some() { "  Esc back   q quit" } else { "  ↑↓ move   Enter logs / focus   a mark read   q quit" }))
+    }
+    let out = ""
+    for i in 0..std.num.min(height, screen.len()) {
+        let (ink, text) = screen[i]
+        out.push("\x1b[${i + 1};1H${ink.code()}\x1b[2K${take_chars(printable(text), if width > 0 { width - 1 } else { 0 })}")
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Ink { Plain, Grey, Green, Yellow, Cyan }
+
+priv fn Ink.code(i: Ink) -> str {
+    match i { .Plain => "\x1b[0m", .Grey => "\x1b[90m", .Green => "\x1b[32m", .Yellow => "\x1b[33m", .Cyan => "\x1b[36m" }
+}
+
+priv fn Urgency.ink(u: Urgency) -> Ink {
+    match u { .NeedsYou => .Yellow, .Review => .Green, .Working => .Cyan, .Unknown | .Idle => .Grey }
+}

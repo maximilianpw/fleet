@@ -1,0 +1,64 @@
+/// Reading and changing launchd jobs through `launchctl`. A pause is launchd's own persistent
+/// "disabled" override on the job's label, so renaming a label would silently drop its pause.
+namespace fleet
+
+pub fn gui_domain(uid: u32) -> str { "gui/$uid" }
+
+pub fn gui_target(uid: u32, label: str) -> str { "gui/$uid/$label" }
+
+pub fn launch_agent_plist(home: str, label: str) -> str { std.path.join(home, "Library/LaunchAgents/$label.plist") }
+
+/// `.None` when launchctl did not run to completion. `bootout --wait` takes as long as the job
+/// takes to stop, hence the long limit.
+pub fn launchctl(args: Vec<str>) -> Option<Reply> needs { Exec } {
+    let argv: Vec<str> = ["launchctl"]
+    argv.append_cloned(args)
+    let reply = (try Exec.run(Call { argv, timeout: std.time.seconds(120) })).ok() ?? return .None
+    if reply.timed_out { .None } else { .Some(reply) }
+}
+
+pub fn launchctl_ok(args: Vec<str>) -> bool needs { Exec } {
+    let reply = launchctl(args) ?? return false
+    reply.success()
+}
+
+@derive(Copy, Eq)
+pub struct JobFields { pub running: bool, pub pid: Option<u32> }
+
+/// Only `state = running` counts; `state = not running` does not. The last numeric PID wins.
+pub fn parse_job(text: str) -> JobFields {
+    let out = JobFields { running: false, pid: .None }
+    for line in text.lines() {
+        let w = words(line)
+        if w.len() < 3 || w[1] != "=" { continue }
+        if w[0] == "state" && w[2] == "running" { out.running = true }
+        if w[0] == "pid" && parse_u32(w[2]) is .Some(pid) { out.pid = .Some(pid) }
+    }
+    out
+}
+
+/// Labels must match with their quotes, or port 30000's override would pause port 3000.
+pub fn is_disabled(text: str, label: str) -> bool {
+    let key = "\"$label\""
+    for line in text.lines() {
+        let w = words(line)
+        if w.len() >= 3 && w[0] == key && w[1] == "=>" && (w[2] == "true" || w[2] == "disabled") { return true }
+    }
+    false
+}
+
+/// `Unknown` is never absence: a caller that took it for `Missing` could start a second tunnel.
+@derive(Copy, Eq)
+pub enum JobRead { Loaded { fields: JobFields }, Missing, Unknown }
+
+pub fn read_job(target: str) -> JobRead needs { Exec } {
+    let .Some(reply) = launchctl(["print", target.clone()]) else { return .Unknown }
+    if reply.success() { return .Loaded(parse_job(reply.stdout)) }
+    if reply.stderr.contains("Could not find service") { .Missing } else { .Unknown }
+}
+
+/// `.None` when launchd would not say, which is not "not paused".
+pub fn read_disabled(uid: u32, label: str) -> Option<bool> needs { Exec } {
+    let reply = launchctl(["print-disabled", gui_domain(uid)]) ?? return .None
+    if reply.success() { .Some(is_disabled(reply.stdout, label)) } else { .None }
+}

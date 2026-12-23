@@ -1,0 +1,59 @@
+/// `fleet forward` and `fleet t3`: opening a local port to a remote one.
+namespace fleet
+
+priv fn run_forward(config: Option<str>, args: Vec<str>)
+    needs { Exec, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { Error } {
+    let verb = args.get_cloned(0) ?? fail Error.Invalid(USAGE)
+    let rest = args.slice(1, args.len())
+    match verb {
+        "list" | "ls" => {
+            let _ = load_config(config)?
+            let json = rest.contains("--json")
+            rest.retain { a => a != "--json" }
+            if rest.len() > 1 { fail .Invalid(USAGE) }
+            let port: Option<Port> = match rest.get_view(0) { .Some(raw) => .Some(Port.parse(raw)?), .None => .None }
+            let rows = forward_rows(list_processes()?)
+            write_stdout(if json { pretty(rows_on(rows, port)) } else { render_forwards(rows, port) })?
+        },
+        "stop" | "delete" | "rm" => {
+            let c = load_config(config)?
+            let stopped = stop_forwards(c, parse_pids(rest)?)?
+            write_stdout(std.text.join(["${stopped_message(pid)}\n" for pid in stopped], ""))?
+        },
+        host => {
+            if rest.len() < 2 || rest.len() > 3 { fail .Invalid(USAGE) }
+            let local = Port.parse(rest[0])?
+            let remote = Port.parse(rest[1])?
+            let c = load_config(config)?
+            let planned = plan_forward(c, host, local, remote, rest.get_cloned(2) ?? "")?
+            ensure_ports_free([local], list_processes()?)?
+            fail replace_with(planned)
+        },
+    }
+}
+
+pub fn plan_forward(c: Config, token: str, local: Port, remote: Port, remote_host: str) -> Planned fails { Error } {
+    validate_target(token)?
+    let target = match c.resolve(token) {
+        .Some(r) => r.host.forward_target.clone(),
+        .None => "fleet-forward-$token",
+    }
+    let host = if remote_host.is_empty() { "localhost" } else { remote_host }
+    dedicated_forward("127.0.0.1:$local:$host:$remote", target)
+}
+
+pub fn plan_t3(c: Config, token: str, local: Option<Port>) -> (Planned, Port) fails { Error } {
+    validate_target(token)?
+    let found = c.require(token)?
+    let remote = found.host.t3code_port ?? fail Error.Invalid("fleet: host does not declare a T3 Code port: $token")
+    let port = local ?? remote
+    (dedicated_forward("127.0.0.1:$port:127.0.0.1:$remote", found.host.forward_target), port)
+}
+
+/// A connection of its own: through a shared master the forward would outlive this command.
+pub fn dedicated_forward(spec: str, target: str) -> Planned {
+    ssh([
+        "-o", "ExitOnForwardFailure=yes", "-o", "ForwardAgent=no", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+        "-N", "-L", spec.clone(), target.clone(),
+    ], "open an SSH forward")
+}

@@ -1,0 +1,30 @@
+/// Which hosts a command is for: the named ones or all, narrowed by `--where`.
+namespace fleet
+
+pub fn select_hosts(c: Config, names: Vec<str>, filter: Option<Filter>, presence: Map<str, Presence>) -> Vec<str> fails { Error } {
+    let chosen: Vec<str> = []
+    for name in names {
+        let found = c.require(name)?
+        if !chosen.contains(found.host.name) { chosen.push(found.host.name.clone()) }
+    }
+    if names.is_empty() { for h in c.hosts { chosen.push(h.name.clone()) } }
+    let .Some(f) = filter else { return chosen }
+    let out: Vec<str> = []
+    for name in chosen {
+        let .Some(h) = c.host(name) else { continue }
+        let online: Option<bool> = match presence.get_view(name) {
+            .Some(p) => p.online(),
+            .None => .None,
+        }
+        if f.matches(c, h, online)? { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Never empty: a command that was about to use the host must not run without one.
+priv fn pick_hosts(c: Config, where: Option<str>) -> Vec<str> needs { Exec } fails { Error } {
+    let filter = Filter.parse_optional(where)?
+    let hosts = select_hosts(c, [], filter, presence_for(c, filter))?
+    if hosts.is_empty() { fail .Failed("fleet: no host matches --where ${where ?? ""}") }
+    hosts
+}

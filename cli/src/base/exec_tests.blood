@@ -1,0 +1,68 @@
+namespace fleet
+
+fn script(text: str) -> Vec<str> { ["sh", "-c", text.clone()] }
+
+test "a child's output and status come back, also when it was killed" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live } {
+        let done = Exec.run(Call { argv: script("echo out; echo err >&2; exit 7") })?
+        assert done == Reply { code: 7, stdout: "out\n", stderr: "err\n" }
+        assert Exec.run(Call { argv: script("kill -KILL $$$$") })?.code == 137
+        assert Exec.run(Call { argv: script("echo \"$$X $$HOME\""), env: ["X=1", "HOME=/h"] })?.stdout == "1 /h\n"
+        assert Exec.run(Call { argv: script("head -c 300000 /dev/zero | tr '\\0' x") })?.stdout.len() == 300_000
+        assert (try Exec.run(Call { argv: ["/nonexistent/program"] })) is .Err(_)
+    }
+}
+
+test "a deadline keeps what was written and leaves no descendant" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live } {
+        let from = std.sys.Clock.now()
+        let late = Exec.run(Call {
+            argv: script("trap '' TERM; (trap '' TERM; exec sleep 30) & echo $$!; wait"), group: true
+            timeout: std.time.millis(200), grace: std.time.millis(100),
+        })?
+        assert late.timed_out
+        assert late.code == 124
+        assert std.sys.Clock.now() - from < 3_000_000_000
+        let descendant = parse_decimal(late.stdout.trim()) ?? 0
+        assert descendant > 0
+        std.sys.Clock.sleep(std.time.millis(50))
+        assert (try std.sys.Process.kill(descendant, 0)) is .Err(_)
+    }
+}
+
+test "a background process that keeps stdout open is not waited for" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live } {
+        let from = std.sys.Clock.now()
+        assert Exec.run(Call { argv: script("sleep 3 & echo done") })?.stdout == "done\n"
+        assert std.sys.Clock.now() - from < 2_000_000_000
+    }
+}
+
+test "a relay moves every byte and blames the side that failed" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live } {
+        let limit = std.time.seconds(10)
+        let whole = Exec.relay(script("head -c 400000 /dev/zero"), script("test $$(wc -c) = 400000"), limit)?
+        assert whole.from.code == Option.Some(0)
+        assert whole.to.code == Option.Some(0)
+
+        let reader = Exec.relay(script("echo gone >&2; exit 3"), script("cat >/dev/null"), limit)?
+        assert reader.from == RelaySide { code: .Some(3), stderr: "gone\n" }
+
+        let from = std.sys.Clock.now()
+        let writer = Exec.relay(script("head -c 9000000 /dev/zero"), script("echo full >&2; exit 4"), limit)?
+        assert writer.to == RelaySide { code: .Some(4), stderr: "full\n" }
+        assert std.sys.Clock.now() - from < 5_000_000_000
+
+        assert Exec.relay(script("sleep 9"), script("cat >/dev/null"), std.time.millis(200))?.timed_out
+    }
+}
+
+test "a remote is asked without a password prompt, and a slow one is given up on" {
+    let argv = query_argv("workbox", "true", .Some("/run/fleet"), false)
+    assert argv[0] == "ssh"
+    assert argv[argv.len() - 2] == "workbox"
+    let line = std.text.join(argv, " ")
+    assert line.contains("BatchMode=yes")
+    assert line.contains("ControlPath=/run/fleet/")
+    assert !std.text.join(query_argv("workbox", "true", .None, false), " ").contains("ControlPersist")
+}

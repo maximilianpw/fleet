@@ -1,0 +1,15 @@
+namespace fleet
+
+test "state and pid come from the job itself" {
+    let running = parse_job("gui/501/x = {\n\tstate = running\n\tpid = 4242\n\tlast exit code = 0\n}\n")
+    assert running == JobFields { running: true, pid: .Some(4242) }
+    assert parse_job("\tstate = not running\n\tpid = none\n") == JobFields { running: false, pid: .None }
+}
+
+test "a pause on port 30000 is not a pause on port 3000" {
+    let text = "disabled services = {\n\t\"${tunnel_label(30000)}\" => true\n\t\"${tunnel_label(5173)}\" => false\n}\n"
+    assert is_disabled(text, tunnel_label(30000))
+    assert !is_disabled(text, tunnel_label(3000))
+    assert !is_disabled(text, tunnel_label(5173))
+    assert is_disabled("\t\"${tunnel_label(3000)}\" => disabled\n", tunnel_label(3000))
+}

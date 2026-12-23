@@ -1,0 +1,56 @@
+/// `fleet repos fix`: rewrites one origin URL. The only part of `repos` that writes, and only here.
+namespace fleet
+
+@derive(std.Json)
+priv struct FixJson {
+    after: str
+    after_protocol: str
+    applied: bool
+    before: str
+    before_protocol: str
+    checkout: str
+    remote: str
+}
+
+/// Rewrites one origin URL in one local checkout, and only if it still says `from`.
+priv fn fix_origin(checkout: str, from: str, to: str, apply: bool, json: bool)
+    needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    validate_repo_roots([checkout.clone()])?
+    for url in [from.clone(), to.clone()] {
+        let bare = after_prefix(after_prefix(url, "ssh://"), "git@")
+        if url.len() > 2048 || has_control(url) || url.contains("?") || url.contains("#") || url.contains("%") || bare.contains("@") {
+            fail .Invalid("fleet: use credential-free HTTPS or SSH URLs")
+        }
+    }
+    let root = std.text.strip_suffix(checkout, "/") ?? checkout
+    let args = "${sh_quote(root)} ${sh_quote(from)} ${sh_quote(to)} ${if apply { "apply" } else { "preview" }}"
+    let reply = Remote.open().run(.Local, "set -- $args;\n$REPO_COMMON\n$REPO_FIX")
+    let result = reply.stdout.trim()
+    let (before, after) = split_once(result, " ") ?? ("", "")
+    if !reply.success() || !is_repo_identity(before) || !is_repo_identity(after) {
+        fail .Invalid("fleet: repos fix: ${fix_failure(result)}")
+    }
+    if json {
+        return write_stdout(pretty(FixJson {
+            after, after_protocol: url_protocol(to), applied: apply, before, before_protocol: url_protocol(from)
+            checkout: checkout.clone(), remote: "origin"
+        }))?
+    }
+    let label = if apply { "Applied" } else { "Preview (no change; rerun with --apply)" }
+    write_stdout("$label: $checkout  origin: $before (${url_protocol(from)}) -> $after (${url_protocol(to)})\n")?
+}
+
+priv fn url_protocol(url: str) -> str { if url.starts_with("https://") { "https" } else { "ssh" } }
+
+priv fn fix_failure(word: str) -> str {
+    match word {
+        "no_git" => "Git not found",
+        "unsafe" => "use credential-free HTTPS or SSH URLs",
+        "unchanged" => "the requested URLs are identical",
+        "checkout" => "expected a standalone local Git checkout, not a symlink or shared worktree",
+        "locked" => "Git configuration is locked",
+        "mismatch" => "expected origin does not match the single configured origin",
+        "ambiguous" => "explicit push URLs or URL rewrites require manual review",
+        _ => "could not confirm the repair; check local Git configuration",
+    }
+}

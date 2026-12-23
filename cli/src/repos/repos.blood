@@ -1,0 +1,34 @@
+/// `fleet repos`: one bounded read of Git state per host.
+namespace fleet
+
+pub fn run_repos(c: Config, command: ReposCommand)
+    needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    match command {
+        .Default(args) => show_repos(c, args, if args.all { .All } else { .Status })?,
+        .Status(args) => show_repos(c, args, if args.all { .All } else { .Status })?,
+        .Compare(args) => show_repos(c, args, .Compare)?,
+        .Doctor { args, checkout: .None, .. } => show_repos(c, args, .Doctor)?,
+        .Doctor { args, verify_remotes, checkout: .Some(path) } => {
+            if !args.roots.is_empty() || args.pick.filter.is_some() || args.pick.hosts.len() != 1 {
+                fail .Invalid("fleet: --checkout requires one explicit HOST and path")
+            }
+            let hosts = scan_hosts(c, args.pick.hosts, .None, [path.clone()], .Checkout(verify_remotes))?
+            print_repos(c, hosts, .Checkout(verify_remotes), args.json)?
+        },
+        .Inspect(args) => show_project(c, args, .Inspect)?,
+        .Diff { args, files } => show_project(c, args, if files { .Files } else { .Counts })?,
+        .Fix { checkout, from, to, apply, json } => fix_origin(checkout, from, to, apply, json)?,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RepoView { Status, All, Compare, Doctor, Checkout { verify: bool } }
+
+priv fn show_repos(c: Config, args: RepoStatusArgs, view: RepoView)
+    needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    print_repos(c, scan_hosts(c, args.pick.hosts, args.pick.filter, args.roots, view)?, view, args.json)?
+}
+
+priv fn print_repos(c: Config, hosts: Vec<HostScan>, view: RepoView, json: bool) needs { std.sys.Stdio } fails { Error } {
+    write_stdout(if json { repos_json(c, hosts, view) } else { render_repos(c, hosts, view) })?
+}

@@ -254,7 +254,7 @@ enrollment as `yes` or `no`.
 
 Fleet rejects, before starting a subprocess:
 
-- unsupported schema version or unknown fields
+- unsupported schema version or unknown fields (the message names the full key, such as `hosts.a.guy`)
 - duplicate aliases or missing required fields
 - ports outside `1..65535` or duplicate managed local ports
 - mapping host that is undeclared or is the current host

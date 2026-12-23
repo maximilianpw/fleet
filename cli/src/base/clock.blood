@@ -1,0 +1,12 @@
+/// The time now, as agent records (seconds) and jobs (milliseconds) store it.
+namespace fleet
+
+pub fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { 0 } else { ns.to_u64() / 1_000_000_000 }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { 0 } else { ns.to_u64() / 1_000_000 }
+}

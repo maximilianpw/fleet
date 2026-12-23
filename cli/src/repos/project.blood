@@ -1,0 +1,190 @@
+/// `fleet repos inspect` and `diff`: finds one project across the hosts first, then asks only its
+/// checkouts for detail, so file names from other repositories never leave their host.
+namespace fleet
+
+priv struct Answer { rows: Vec<Option<Details>>, agents: Option<Vec<RepoActivity>> }
+
+@derive(std.Json)
+priv struct NextAction { argv: Vec<str>, mutates: bool }
+
+@derive(std.Json)
+priv struct ProjectJson {
+    @std.Json(raw: true)
+    hosts: str
+    inventory_complete: bool
+    matched_checkouts: u64
+    next_actions: Vec<NextAction>
+    observed_at: u64
+    possible_overlaps: Vec<str>
+    remote_verified: bool
+    repository: str
+    risks: Vec<str>
+}
+
+pub fn resolve_project(c: Config, hosts: Vec<HostScan>, name: str) -> str fails { Error } {
+    if is_repo_identity(name) { return canonical_origin(c, name) }
+    let found: Set<str> = Set.new()
+    for x in read_checkouts(hosts) {
+        if !is_repo_identity(x.git.origin) { continue }
+        let id = canonical_origin(c, x.git.origin)
+        if id.ends_with("/$name") || x.git.origin.ends_with("/$name") { let _ = found.insert(id) }
+    }
+    let ids = found.items()
+    ids.sort()
+    if ids.is_empty() { fail .Invalid("fleet: no matching origin observed; check fleet repos --all and unavailable hosts") }
+    if ids.len() > 1 { fail .Invalid("fleet: ambiguous repository; specify one of: ${std.text.join(ids, ", ")}") }
+    ids[0].clone()
+}
+
+/// Keeps the project's checkouts and the ones Git could not read, which may be it. False when
+/// some part of the inventory is unknown.
+priv fn keep_project(c: Config, mut hosts: Vec<HostScan>, id: str) -> bool {
+    let complete = !hosts.is_empty()
+    for i in 0..hosts.len() {
+        let .Scanned(found) = hosts[i].scan.clone() else { complete = false; continue }
+        if found.timed_out || !found.truncated_roots.is_empty() || !found.unavailable_roots.is_empty() { complete = false }
+        let kept: Vec<Checkout> = []
+        for x in found.checkouts {
+            match x.git {
+                .Error(_) => { complete = false; kept.push(x.clone()) },
+                .Read(git) => {
+                    if !is_repo_identity(git.origin) { complete = false }
+                    if canonical_origin(c, git.origin) == id { kept.push(x.clone()) }
+                },
+            }
+        }
+        hosts[i].scan = .Scanned(ScanFound {
+            truncated_roots: found.truncated_roots.clone(), unavailable_roots: found.unavailable_roots.clone()
+            timed_out: found.timed_out, checkouts: kept
+        })
+    }
+    complete
+}
+
+pub fn show_project(c: Config, args: ProjectArgs, detail: Detail)
+    needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let hosts = scan_hosts(c, args.hosts, args.filter, args.roots, .Status)?
+    let id = resolve_project(c, hosts, args.name)?
+    let complete = keep_project(c, mut hosts, id)
+    let r = Remote.open()
+    let state_dir = (try agent_state_dir()).ok()
+    let answers = std.tasks.for_n_bounded(hosts.len(), FAN_OUT, { i => ask_project(c, hosts[i], detail, r, state_dir) })
+
+    let touched: Map<str, u64> = Map.new()
+    let actions: Vec<NextAction> = []
+    let risks: Set<str> = Set.new()
+    let heads: Set<str> = Set.new()
+    let observed: u64 = 0
+    for i in 0..hosts.len() {
+        let .Scanned(found) = hosts[i].scan.clone() else { continue }
+        let row: u64 = 0
+        let filled: Vec<Checkout> = []
+        for x in found.checkouts {
+            let .Read(git) = x.git else { filled.push(x.clone()); continue }
+            observed += 1
+            if git.head is .Some(head) { let _ = heads.insert(head.clone()) }
+            let answer: Option<Details> = answers[i].rows.get_cloned(row) ?? Option.None
+            row += 1
+            if answer.is_none() { complete = false }
+            let details = answer ?? Details { matched_via: "origin", risks: ["detail_unavailable"], changes: .None, inspection: .None }
+            if git.origin != id { details.matched_via = "alias" }
+            details.inspection = with_agents(details.inspection, answers[i].agents, x.path)
+            details.risks.append_cloned(details.found_risks(git))
+            for risk in details.risks { let _ = risks.insert(risk.clone()) }
+            for path in details.file_names() { touched.insert(path.clone(), (touched.get_cloned(path) ?? 0) + 1) }
+            filled.push(Checkout { path: x.path.clone(), git: x.git.clone(), details: .Some(details) })
+        }
+        if row > 0 && !(detail is .Files) { actions.push(next_diff(id, hosts[i].host, args.roots, detail)) }
+        hosts[i].scan = .Scanned(ScanFound {
+            truncated_roots: found.truncated_roots.clone(), unavailable_roots: found.unavailable_roots.clone()
+            timed_out: found.timed_out, checkouts: filled
+        })
+    }
+    let overlaps = [path.clone() for path in sorted_keys(touched) if (touched.get_cloned(path) ?? 0) > 1]
+    if !complete { let _ = risks.insert("incomplete_inventory") }
+    if observed == 0 { let _ = risks.insert("not_observed") }
+    if heads.len() > 1 { let _ = risks.insert("different_heads") }
+    if !overlaps.is_empty() { let _ = risks.insert("possible_overlap") }
+    let all_risks = risks.items()
+    all_risks.sort()
+    if args.json {
+        return write_stdout(pretty(ProjectJson {
+            hosts: hosts_json(hosts), inventory_complete: complete, matched_checkouts: observed, next_actions: actions
+            observed_at: now_secs(), possible_overlaps: overlaps, remote_verified: false, repository: id, risks: all_risks
+        }))?
+    }
+    let out = "$id  ($observed observed)\n${render_repos(c, hosts, .All)}"
+    for path in overlaps { out.push("Possible overlap: ${printable(path)}\n") }
+    if !all_risks.is_empty() { out.push("Attention: ${std.text.join(all_risks, ", ")}\n") }
+    if !actions.is_empty() {
+        out.push("Next: fleet repos diff $id${if detail is .Inspect { "" } else { " --files" }} (use the same host and root selection)\n")
+    }
+    write_stdout(out)?
+}
+
+priv fn next_diff(id: str, host: str, roots: Vec<str>, detail: Detail) -> NextAction {
+    let argv: Vec<str> = ["fleet", "repos", "diff", id.clone(), "--host", host.clone()]
+    for root in roots { argv.append_cloned(["--root", root.clone()]) }
+    if !(detail is .Inspect) { argv.push("--files") }
+    argv.push("--json")
+    NextAction { argv, mutates: false }
+}
+
+priv fn with_agents(found: Option<Inspection>, agents: Option<Vec<RepoActivity>>, path: str) -> Option<Inspection> {
+    let out = (found ?? return .None).clone()
+    let .Some(all) = agents else { return .Some(out) }
+    let here: Vec<SeenAgent> = []
+    for a in all {
+        if a.cwd == path || a.cwd.starts_with("$path/") {
+            here.push(SeenAgent { agent: printable(a.agent), state: a.state, updated_at: a.updated_at })
+        }
+    }
+    out.reported_agents = .Some(here)
+    .Some(out)
+}
+
+const NO_ANSWER: Answer = Answer { rows: [], agents: .None }
+
+priv fn ask_project(c: Config, h: HostScan, detail: Detail, r: Remote, state_dir: Option<str>) -> Answer needs { Exec, std.sys.Fs } {
+    let .Scanned(found) = h.scan else { return NO_ANSWER.clone() }
+    let .Some(host) = c.resolve(h.host) else { return NO_ANSWER.clone() }
+    let args = project_args(found.checkouts)
+    if args.is_empty() { return NO_ANSWER.clone() }
+    let mode = match detail { .Inspect => "inspect", .Counts => "diff", .Files => "files" }
+    let activity = if host.is_local { "local" } else { "remote" }
+    let reply = r.run(Endpoint.of(host), remote_script("fleet-project", "mode=$mode; activity=$activity; set -- $args;\n$REPO_COMMON\n$REPO_WORKTREE\n$REPO_PROJECT"))
+    let body = std.text.strip_prefix(reply.stdout, "fleet-project\n") ?? return NO_ANSWER.clone()
+    let (rows, rest) = parse_project_rows(body, detail)
+    let agents: Option<Vec<RepoActivity>> = if !(detail is .Inspect) { .None }
+        else if host.is_local { match state_dir { .Some(dir) => repo_activity_in(dir), .None => .None } }
+        else { (try std.json.decode<Vec<RepoActivity>>(std.text.strip_prefix(rest, "agents\n") ?? "")).ok() }
+    Answer { rows, agents }
+}
+
+/// `PATH ORIGIN HEAD` for each readable checkout, stopping at the first that cannot be sent. The
+/// host then checks that origin and head still match before it answers.
+priv fn project_args(checkouts: Vec<Checkout>) -> str {
+    let out = ""
+    for x in checkouts {
+        let .Read(git) = x.git else { continue }
+        let climbs = x.path.split("/").find_index({ p => p == "." || p == ".." }).is_some()
+        if climbs || x.path.contains("\u{fffd}") || (try validate_script_value(x.path)) is .Err(_) { break }
+        let next = "${sh_quote(x.path)} ${sh_quote(git.origin)} ${sh_quote(git.head ?? "-")}"
+        if out.len() + next.len() > 49152 { break }
+        if !out.is_empty() { out.push(" ") }
+        out.push(next)
+    }
+    out
+}
+
+priv fn parse_project_rows(body: str, detail: Detail) -> (Vec<Option<Details>>, str) {
+    let rows: Vec<Option<Details>> = []
+    let rest = body.clone()
+    loop {
+        let after = std.text.strip_prefix(rest, "begin\n") ?? break
+        let (row, next) = split_once(after, "\nend\n") ?? break
+        rows.push(parse_details(row, detail))
+        rest = next
+    }
+    (rows, rest)
+}

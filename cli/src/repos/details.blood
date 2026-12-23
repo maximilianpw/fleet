@@ -1,0 +1,104 @@
+/// What `inspect` and `diff` learn about one checkout.
+namespace fleet
+
+@derive(Eq, std.Json)
+pub struct Details {
+    pub matched_via: str
+    pub risks: Vec<str>
+    pub changes: Option<Changes>
+    @std.Json(omit_empty: true)
+    pub inspection: Option<Inspection>
+}
+
+@derive(Copy, Eq)
+pub enum Detail { Inspect, Counts, Files }
+
+@derive(Eq, std.Json)
+pub struct Changes {
+    pub staged: u64
+    pub unstaged: u64
+    pub conflicts: u64
+    pub untracked: u64
+    @std.Json(omit_empty: true)
+    pub files: Option<Vec<FileChange>>
+    pub truncated: bool
+}
+
+@derive(Eq, std.Json)
+pub struct FileChange { pub xy: str, pub path: str }
+
+@derive(Eq, std.Json)
+pub struct Inspection {
+    pub branches: Vec<BranchState> = []
+    pub branches_truncated: bool = false
+    pub repository_stashes: Option<u64> = .None
+    pub operations: Vec<str> = []
+    pub reported_agents: Option<Vec<SeenAgent>> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct BranchState { pub name: str, pub head: str, pub upstream: Option<str>, pub tracking: str }
+
+@derive(Eq, std.Json)
+pub struct SeenAgent { pub agent: str, pub state: AgentState, pub updated_at: u64 }
+
+pub fn Details.file_names(d: Details) -> Vec<str> {
+    let changes = d.changes ?? return []
+    let files = changes.files ?? return []
+    let names: Set<str> = Set.new()
+    for f in files { let _ = names.insert(f.path.clone()) }
+    names.items()
+}
+
+pub fn Details.found_risks(d: Details, git: GitState) -> Vec<str> {
+    let out = git.issues()
+    if git.branch.is_none() { out.push("detached_head") }
+    if git.upstream is .Cached { ahead, behind, .. } {
+        if ahead > 0 { out.push("ahead_of_cache") }
+        if behind > 0 { out.push("behind_cache") }
+    }
+    match d.changes {
+        .Some(c) => {
+            if c.staged > 0 || c.unstaged > 0 { out.push("tracked_changes") }
+            if c.untracked > 0 { out.push("untracked_files") }
+            if c.conflicts > 0 { out.push("unmerged_paths") }
+            if c.truncated { out.push("files_truncated") }
+        },
+        .None => out.push("changes_unknown"),
+    }
+    let .Some(i) = d.inspection else { return out }
+    if !i.operations.is_empty() { out.push("operation_in_progress") }
+    if i.branches_truncated { out.push("branches_truncated") }
+    if i.branches.find_index({ b => b.tracking.contains("ahead ") }).is_some() { out.push("branch_ahead_of_cache") }
+    if i.branches.find_index({ b => b.upstream.is_none() || b.tracking == "gone" }).is_some() { out.push("branch_without_cached_upstream") }
+    match i.repository_stashes {
+        .None => out.push("stash_count_unknown"),
+        .Some(n) => if n > 0 { out.push("repository_stashes") },
+    }
+    match i.reported_agents {
+        .None => out.push("agent_activity_unknown"),
+        .Some(agents) => if agents.find_index({ a => a.state.is_busy() }).is_some() { out.push("agent_reported_busy") },
+    }
+    out
+}
+
+pub fn Details.render(d: Details) -> str {
+    let out = if d.matched_via == "alias" { "  Matched by configured origin alias\n" } else { "" }
+    match d.changes {
+        .Some(c) => {
+            out.push("  staged ${c.staged}  unstaged ${c.unstaged}  unmerged ${c.conflicts}  untracked ${c.untracked}\n")
+            if c.files is .Some(files) { for f in files { out.push("  ${f.xy}  ${printable(f.path)}\n") } }
+        },
+        .None => out.push("  Changes unknown\n"),
+    }
+    if d.inspection is .Some(i) {
+        for op in i.operations { out.push("  In progress: $op\n") }
+        for b in i.branches { out.push("  ${b.head[..10]} ${b.name}  ${b.upstream ?? "upstream"}  ${b.tracking}\n") }
+        if i.repository_stashes is .Some(n) { out.push("  Repository stashes: $n\n") }
+        if i.reported_agents is .Some(agents) {
+            for a in agents { out.push("  ${a.agent} reported ${a.state.label()} at ${a.updated_at}\n") }
+        }
+    }
+    if !d.risks.is_empty() { out.push("  ${std.text.join(d.risks, ", ")}\n") }
+    out
+}

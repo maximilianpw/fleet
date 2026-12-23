@@ -1,0 +1,98 @@
+/// `fleet job` and its subcommands.
+namespace fleet
+
+pub fn run_job(command: JobCommand, json: bool)
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let root = jobs_root()?
+    match command {
+        .Start { name, argv } => {
+            let args: Vec<str> = []
+            for a in argv {
+                if !a.after_double_dash { fail .Invalid("fleet: put -- before the command: fleet job start -- COMMAND [ARG]...") }
+                args.push((try a.path.to_str()).ok() ?? fail Error.Invalid("fleet: a job's command must be UTF-8"))
+            }
+            start_job(name ?? file_name(args[0]), [args], json)?
+        },
+        .Default | .List => print_jobs(list_jobs(root)?, json)?,
+        .Collect => {
+            let claimed: Vec<Job> = []
+            for job in list_jobs(root)? {
+                if job.seen || !acknowledge_job(root, job)? { continue }
+                let mine = job.clone()
+                mine.seen = true
+                claimed.push(mine)
+            }
+            print_jobs(claimed, json)?
+        },
+        .Show(id) => print_job(read_job_at(root, id)?, json)?,
+        .Logs { id, follow } => print_log(root, id, follow, json)?,
+        .Wait(id) => {
+            let job = wait_for_job(root, id)?
+            print_job(job, json)?
+            match job.phase() {
+                .Exited(code) => if code != 0 { fail quiet_exit(code) },
+                .Stopped => fail quiet_exit(143),
+                _ => fail quiet_exit(1),
+            }
+        },
+        .Stop(id) => {
+            if read_job_at(root, id)?.is_running() { let _ = create_marker(std.path.join(job_dir(root, id)?, "stop"))? }
+            let job = wait_for_job(root, id)?
+            print_job(job, json)?
+            if job.state is .Interrupted { fail .Failed("fleet: worker lost; cannot confirm the command stopped") }
+        },
+    }
+}
+
+pub fn start_job(name: str, steps: Vec<Vec<str>>, json: bool)
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+    if !valid_steps(name, steps) { fail .Failed("fleet: expected a short name and one or more nonempty command arrays") }
+    let id = launch_worker(Launch { name: name.clone(), steps: steps.clone() })?
+    if json { write_line(read_job_at(jobs_root()?, id)?)? } else { write_stdout("$id\n")? }
+}
+
+pub fn valid_steps(name: str, steps: Vec<Vec<str>>) -> bool {
+    if name.trim().is_empty() || name.len() > 160 || has_control(name) || steps.is_empty() { return false }
+    for argv in steps {
+        if (argv.get_view(0) ?? "").is_empty() { return false }
+        for arg in argv { if arg.contains("\0") { return false } }
+    }
+    true
+}
+
+priv fn wait_for_job(root: str, id: str) -> Job needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    loop {
+        let job = read_job_at(root, id)?
+        if !job.is_running() { return job }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn print_log(root: str, id: str, follow: bool, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let position: u64 = 0
+    let first = true
+    loop {
+        // Read before the output, so what a job wrote just before it ended is still shown.
+        let running = read_job_at(root, id)?.is_running()
+        let (text, end) = read_log(root, id, position)?
+        position = end
+        if !json { write_stdout(printable_lines(text))? } else if first || !text.is_empty() { write_line(text)? }
+        first = false
+        if !follow || !running { return }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+priv fn print_job(job: Job, json: bool) needs { std.sys.Stdio, std.sys.Clock } fails { Error } {
+    if json { write_line(job)? } else { write_stdout(job_row(job, now_ms()))? }
+}
+
+priv fn print_jobs(jobs: Vec<Job>, json: bool) needs { std.sys.Stdio, std.sys.Clock } fails { Error } {
+    if json { return write_line(jobs)? }
+    let now = now_ms()
+    write_stdout(std.text.join([job_row(j, now) for j in jobs], ""))?
+}
+
+pub fn job_row(j: Job, now: u64) -> str {
+    "${pad(j.id, 19)} ${pad(j.detail(now), 28)} ${printable(j.name)}  ${printable(j.cwd)}\n"
+}

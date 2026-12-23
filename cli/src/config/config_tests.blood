@@ -1,0 +1,108 @@
+/// Reading a configuration, choosing the file, and `--where`.
+namespace fleet
+
+fn config_error(toml: str) -> str { message_of(try parse_config(toml)) }
+
+test "a configuration resolves names, aliases and tunnels" {
+    let c = parse_config(full_toml())?
+    let work = c.resolve("workbox") ?? fail Error.Failed("no workbox")
+    let dev = c.resolve("dev") ?? fail Error.Failed("no dev")
+    assert (work.host.name.clone(), work.host.ssh_target.clone(), work.host.forward_target.clone()) == ("workbox", "workbox", "fleet-forward-workbox")
+    assert (dev.host.name.clone(), dev.host.ssh_target.clone(), dev.host.forward_target.clone()) == ("workbox", "dev", "fleet-forward-dev")
+    assert (c.resolve("portable") ?? fail Error.Failed("no portable")).is_local
+    assert c.supervisor is .Launchd
+    assert c.mappings.len() == 1
+    let part = parse_config(full_toml().replace("tmux_target = \"tm-dev\"\nforward_target = \"fleet-forward-dev\"\n", ""))?
+    let kept = part.resolve("dev") ?? fail Error.Failed("no dev")
+    assert kept.host.forward_target == "fleet-forward-workbox"
+    assert kept.host.tmux_target == Option.Some("tm-workbox")
+    let list = render_list(c)
+    assert list.starts_with("Current machine: laptop\n\nHOST               USER         TARGET                   ROLE             CLIENT   ALIASES\n")
+    assert list.contains("workbox.example.test")
+    assert !list.contains("tm-workbox")
+    assert (parse_config(THREE_HOSTS.replace("os = \"linux\"", "os = \"plan9\""))?.host("workbox") ?? fail Error.Failed("no host")).os == "plan9"
+}
+
+test "a configuration that cannot be right names what is wrong" {
+    let mapping = "\n[tunnels]\nsupervisor = \"none\"\n[[tunnels.mappings]]\nlocal_port = 5173\nhost = \"workbox\"\nremote_port = 5173\nremote_host = \"localhost\"\nlabel = \"one\"\n"
+    let second = "[[tunnels.mappings]]\nlocal_port = 5173\nhost = \"workbox\"\nremote_port = 1\nremote_host = \"localhost\"\nlabel = \"two\"\n"
+    assert config_error("$THREE_HOSTS$mapping") == "ok"
+    assert config_error("$THREE_HOSTS$mapping".replace("host = \"workbox\"", "host = \"dev\"")) == "ok"
+    for (from, to, says) in [
+        ("schema_version = 1", "schema_version = 1\nguests = 1", "guests: unknown field"),
+        ("schema_version = 1", "schema_version = 1\ncurrentHost = \"a\"", "currentHost: unknown field"),
+        ("schema_version = 1", "schema_version = 2", "unsupported schema_version 2"),
+        ("schema_version = 1", "schema_version = = 1", "line 1"),
+        ("role = \"compute\"", "roll = \"compute\"", "roll"),
+        ("aliases = []", "", "hosts.laptop.aliases: missing"),
+        ("ssh_target = \"workbox\"", "", "hosts.workbox.ssh_target: missing"),
+        ("gui = false", "gui = \"no\"", "hosts.workbox.gui: expected true or false"),
+        ("aliases = [\"dev\"]", "aliases = [\"dev\"]\ntmux_command = \"tmux; rm\"", "invalid tmux_command"),
+        ("current_host = \"laptop\"", "current_host = \"missing\"", "missing"),
+        ("aliases = []", "aliases = [\"dev\"]", "dev"),
+        ("aliases = [\"dev\"]", "aliases = [\"laptop\"]", "laptop"),
+        ("ssh_target = \"workbox\"", "ssh_target = \"-oProxyCommand=x\"", "must not start with '-'"),
+        ("ssh_target = \"workbox\"", "ssh_target = \"work\\nbox\"", "control or whitespace characters: work?box"),
+        ("local_port = 5173", "local_port = 0", "port out of range"),
+        ("local_port = 5173", "local_port = 65536", "port out of range"),
+        ("host = \"workbox\"", "host = \"laptop\"", "laptop"),
+        ("host = \"workbox\"", "host = \"ghost\"", "ghost"),
+        ("remote_host = \"localhost\"", "remote_host = \"::1\"", "::1"),
+        ("remote_host = \"localhost\"\n", "", "remote_host: missing"),
+        ("label = \"one\"", "label = \"../not a label\"", "../not a label"),
+        ("label = \"one\"\n", "label = \"one\"\n$second", "5173"),
+        ("[hosts.studio]", "[hosts.workbox.alias_targets.other]\nssh_target = \"x\"\n[hosts.studio]", "other"),
+    ] {
+        let whole = "$THREE_HOSTS$mapping"
+        let at = whole.find(from) ?? fail Error.Failed("nothing to change for $from")
+        let got = config_error("${whole[..at]}$to${whole[at + from.len()..]}")
+        std.test.assert_eq("$to: $got", got.starts_with("2 ") && got.contains(says), true)
+    }
+}
+
+test "a port is a whole number from 1 to 65535" {
+    for raw in ["0", "65536", "-1", "+80", "80 ", "8o", "", "99999999999999999999"] { assert (try Port.parse(raw)) is .Err(.Invalid(_)) }
+    assert Port.parse("65535")?.number() == 65535
+}
+
+test "the flag wins over FLEET_CONFIG, then XDG, then the home default, and a named file is never skipped" {
+    provide { std.sys.MemFs } {
+        for dir in ["/xdg/fleet", "/home/me/.config/fleet"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/flag.toml", THREE_HOSTS.replace("current_host = \"laptop\"", "current_host = \"studio\""))?
+        std.sys.write_text("/env.toml", THREE_HOSTS.replace("current_host = \"laptop\"", "current_host = \"workbox\""))?
+        std.sys.write_text("/xdg/fleet/config.toml", THREE_HOSTS.replace("\"developer\"", "\"xdg\""))?
+        std.sys.write_text("/home/me/.config/fleet/config.toml", THREE_HOSTS)?
+        let home: (str, str) = ("HOME", "/home/me")
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([home.clone(), ("FLEET_CONFIG", "/env.toml"), ("XDG_CONFIG_HOME", "/xdg")])?) } {
+            assert load_config(.Some("/flag.toml"))?.current_host == "studio"
+            assert load_config(.None)?.current_host == "workbox"
+            assert message_of(try load_config(.Some("/none.toml"))).contains("/none.toml")
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([home.clone(), ("XDG_CONFIG_HOME", "/xdg")])?) } { assert load_config(.None)?.hosts[0].user == "xdg" }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([home.clone()])?) } { assert load_config(.None)?.hosts[0].user == "developer" }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([home.clone(), ("FLEET_CONFIG", "/gone.toml")])?) } {
+            assert message_of(try load_config(.None)).contains("/gone.toml")
+        }
+    }
+}
+
+fn matching(filter: str, online: Option<bool>) -> str {
+    let r: Result<Vec<str>, Error> = try {
+        let c = parse_config(THREE_HOSTS.replace("client_enrolled = true\ngui = false", "client_enrolled = false\ngui = false"))?
+        let f = Filter.parse(filter)?
+        let out: Vec<str> = []
+        for h in c.hosts { if f.matches(c, h, online)? { out.push(h.name.clone()) } }
+        out
+    }
+    match r { .Ok(names) => std.text.join(names, " "), .Err(e) => "${e.message()}" }
+}
+
+test "filter terms all have to hold" {
+    for (filter, wants) in [
+        ("long_running_agents", "studio workbox"), ("long-running-agents=false", "laptop"), ("os=darwin,gui", "laptop studio"),
+        ("!local", "studio workbox"), ("os!=linux", "laptop studio"), ("name=dev", "workbox"), ("client_enrolled=false", "workbox"), ("gui,!gui", ""),
+    ] { std.test.assert_eq(filter, matching(filter, .None), wants) }
+    assert matching("online", .Some(true)) == "laptop studio workbox"
+    assert matching("online", .None).contains("online")
+    for bad in ["color=blue", "gui=maybe", "gui,,os=linux", ""] { assert matching(bad, .None).starts_with("fleet: ") }
+}

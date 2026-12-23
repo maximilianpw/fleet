@@ -1,0 +1,54 @@
+/// The conversation file: where it belongs on the target, and copying it whole.
+namespace fleet
+
+/// The same place under another home, or `.None` outside `from_home`.
+pub fn rehome(path: str, from_home: str, to_home: str) -> Option<str> {
+    if path == from_home { return .Some(to_home.clone()) }
+    let rest = std.text.strip_prefix(path, "$from_home/") ?? return .None
+    .Some("$to_home/$rest")
+}
+
+pub fn is_plain_absolute(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    let rest = path[1..].clone()
+    for part in rest.split("/") { if part == "" || part == "." || part == ".." { return false } }
+    true
+}
+
+/// Claude Code names a project's directory after its path with everything but letters and digits
+/// turned into `-`.
+pub fn claude_project_slug(dir: str) -> str {
+    let out = ""
+    for c in dir.chars() { std.text.push_scalar(mut out, if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { c } else { '-' }) }
+    out
+}
+
+pub fn target_transcript(agent: str, transcript: str, from_home: str, to_home: str, target_dir: str) -> Option<str> {
+    if agent == "claude" || agent == "claude-code" {
+        let (_, file) = rsplit_once(transcript, "/") ?? return .None
+        return .Some("$to_home/.claude/projects/${claude_project_slug(target_dir)}/$file")
+    }
+    let rest = std.text.strip_prefix(transcript, "$from_home/") ?? return .None
+    .Some("$to_home/$rest")
+}
+
+const TRANSCRIPT_WRITE: str = r#"mkdir -p "$dir" && cat > "$part""#
+const TRANSCRIPT_DISCARD: str = r#"rm -f -- "$part""#
+const TRANSFER_LIMIT: std.time.Duration = std.time.seconds(300)
+
+/// Copies to a temporary name first: a cut-off read still ends the writer's input cleanly, so
+/// only this side knows whether the copy is whole.
+priv fn copy_transcript(from: Side, to: Side, source: str, destination: str, r: Remote) needs { Exec } fails { Error } {
+    let part = "$destination.fleet-move.tmp"
+    let vars = shell_vars([("dir", (rsplit_once(destination, "/") ?? (".", "")).0), ("part", part.clone())])
+    let read = ": fleet-transcript-read; cat -- ${sh_quote(source)}"
+    let write = ": fleet-transcript-write; $vars$TRANSCRIPT_WRITE"
+    try { r.relay(from.at, read, to.at, write, TRANSFER_LIMIT)? } catch {
+        e => {
+            let _ = r.run(to.at, ": fleet-transcript-discard; $vars$TRANSCRIPT_DISCARD")
+            fail e.clone()
+        },
+    }
+    let placed = r.run(to.at, ": fleet-transcript-commit; mv -f -- ${sh_quote(part)} ${sh_quote(destination)}")
+    if !placed.success() { fail reply_failed(to.name, placed, "cannot put the copied transcript in place") }
+}

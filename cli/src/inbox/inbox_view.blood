@@ -1,0 +1,76 @@
+/// `fleet inbox --watch`: what each key does.
+namespace fleet
+
+/// What the watch screen shows. `log` names the job whose output replaces the list.
+@derive(Eq)
+pub struct InboxView { pub index: u64 = 0, pub log: Option<str> = .None, pub message: str = "" }
+
+@derive(Copy, Eq)
+pub enum Request { Nothing, Leave, AcknowledgeRow, FocusRow }
+
+pub fn InboxView.press(mut v: InboxView, key: Key, inbox: Inbox) -> Request {
+    v.message = ""
+    if key is .Quit { return .Leave }
+    if v.log.is_some() {
+        if key is .Escape { v.log = .None }
+        return .Nothing
+    }
+    match key {
+        .Escape => return .Leave,
+        .Up => if v.index > 0 { v.index -= 1 },
+        .Down => if v.index + 1 < inbox.rows.len() { v.index += 1 },
+        .Acknowledge => if v.index < inbox.rows.len() && inbox.rows[v.index].target is .LocalJob { return .AcknowledgeRow },
+        .Enter => if v.index < inbox.rows.len() {
+            match inbox.rows[v.index].target {
+                .LocalJob => v.log = .Some(inbox.rows[v.index].item.id.clone()),
+                .HerdrPane { .. } => return .FocusRow,
+                .HookOnly => v.message = "Hook only · no Herdr pane",
+            }
+        },
+        .Quit | .Other => (),
+    }
+    .Nothing
+}
+
+pub fn InboxView.follow(mut v: InboxView, before: Inbox, after: Inbox) {
+    if v.index < before.rows.len() {
+        let was = before.rows[v.index].item.clone()
+        for i in 0..after.rows.len() {
+            let row = after.rows[i].item
+            if row.id == was.id && row.source == was.source { v.index = i; return }
+        }
+    }
+    v.index = std.num.min(v.index, if after.rows.is_empty() { 0 } else { after.rows.len() - 1 })
+}
+
+@derive(Copy, Eq)
+pub enum Key { Up, Down, Enter, Escape, Acknowledge, Quit, Other }
+
+/// Decodes one read. A lone ESC is the Escape key, so the reader must have waited for the rest of
+/// an arrow key before calling this.
+pub fn parse_keys(bytes: [u8]) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        i += 1
+        if b == 27 && i < bytes.len && (bytes[i] == '[' || bytes[i] == 'O') {
+            i += 1
+            while i < bytes.len && bytes[i] < 64 { i += 1 }
+            if i == bytes.len { break }
+            keys.push(match bytes[i] { 'A' => .Up, 'B' => .Down, _ => .Other })
+            i += 1
+            continue
+        }
+        keys.push(match b {
+            27 => .Escape,
+            3 | 'q' => .Quit,
+            13 | 10 => .Enter,
+            'k' => .Up,
+            'j' => .Down,
+            'a' => .Acknowledge,
+            _ => .Other,
+        })
+    }
+    keys
+}

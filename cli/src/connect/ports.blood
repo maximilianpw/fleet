@@ -1,0 +1,112 @@
+/// `fleet ports HOST`: which TCP ports listen there, ready to forward. The host is asked which
+/// tool it has rather than which system it is.
+namespace fleet
+
+@derive(Eq, Ord, Hash, std.Json)
+pub struct ListeningPort {
+    pub port: u16
+    pub address: str
+    @std.Json(omit_empty: true)
+    pub process: Option<str>
+    @std.Json(omit_empty: true)
+    pub pid: Option<u32>
+}
+
+@derive(Eq)
+pub enum PortsProbe { Listed { ports: Vec<ListeningPort> }, NoTools, Incomplete }
+
+priv const PORTS_SCRIPT: str = r#"if command -v ss >/dev/null 2>&1; then echo @ss; ss -ltnpH 2>/dev/null; echo @end; elif command -v lsof >/dev/null 2>&1; then echo @lsof; lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null; echo @end; else echo @none; fi"#
+
+/// Only a listing that reached `@end` counts: a cut-off one would hide ports.
+pub fn parse_ports(stdout: str) -> PortsProbe {
+    let tool = ""
+    let ports: Set<ListeningPort> = Set.new()
+    for line in stdout.lines() {
+        let text = line.trim()
+        if tool.is_empty() {
+            if text == "@none" { return .NoTools }
+            if text == "@ss" || text == "@lsof" { tool = text }
+            continue
+        }
+        if text == "@end" {
+            let found = ports.items()
+            found.sort()
+            return .Listed(found)
+        }
+        let row = if tool == "@ss" { parse_ss_line(text) } else { parse_lsof_line(text) }
+        if row is .Some(port) { let _ = ports.insert(port.clone()) }
+    }
+    .Incomplete
+}
+
+/// `LISTEN 0 4096 127.0.0.1:5173 0.0.0.0:* users:(("node",pid=812,fd=21))`
+priv fn parse_ss_line(line: str) -> Option<ListeningPort> {
+    let fields = words(line)
+    let (address, port) = split_address(fields.get_view(3) ?? return .None) ?? return .None
+    let process: Option<str> = .None
+    let pid: Option<u32> = .None
+    for field in fields {
+        if !field.starts_with("users:") { continue }
+        if split_once(field, "((\"") is .Some((_, rest)) && split_once(rest, "\"") is .Some((name, _)) {
+            process = .Some(name.clone())
+        }
+        if split_once(field, "pid=") is .Some((_, rest)) {
+            let end = rest.find_byte_from(0, { b => !std.text.is_ascii_digit(b) }) ?? rest.len()
+            pid = parse_u32(rest[..end])
+        }
+    }
+    .Some(ListeningPort { port, address, process, pid })
+}
+
+/// `node 812 dev 21u IPv4 0xabc 0t0 TCP 127.0.0.1:5173 (LISTEN)`
+priv fn parse_lsof_line(line: str) -> Option<ListeningPort> {
+    let fields = words(line)
+    if fields.is_empty() || fields[0] == "COMMAND" { return .None }
+    let tcp = fields.find_index({ f => f == "TCP" }) ?? return .None
+    let (address, port) = split_address(fields.get_view(tcp + 1) ?? return .None) ?? return .None
+    .Some(ListeningPort { port, address, process: .Some(fields[0].clone()), pid: parse_u32(fields[1]) })
+}
+
+/// `127.0.0.1:5173`, `*:22` or `[::1]:3000`.
+priv fn split_address(raw: str) -> Option<(str, u16)> {
+    let (left, right) = rsplit_once(raw, ":") ?? return .None
+    let port = parse_decimal(right) ?? return .None
+    if port > 65535 { return .None }
+    let address = left.replace("[", "").replace("]", "")
+    .Some((if address.is_empty() { "*" } else { address }, port.to_u16()))
+}
+
+pub fn render_ports(host: str, ports: Vec<ListeningPort>) -> str {
+    if ports.is_empty() { return "No listening TCP ports reported on $host.\n" }
+    let out = "${pad("PORT", 7)} ${pad("ADDRESS", 24)} PROCESS\n"
+    for p in ports {
+        let process = match (p.process, p.pid) {
+            (.Some(name), .Some(pid)) => "${printable(name)} ($pid)",
+            (.Some(name), .None) => printable(name),
+            (.None, .Some(pid)) => "pid $pid",
+            (.None, .None) => "-",
+        }
+        out.push("${pad("${p.port}", 7)} ${pad(printable(p.address), 24)} $process\n")
+    }
+    let first = ports[0].port
+    out.push("\nforward one with: fleet forward $host $first $first\n")
+    out
+}
+
+pub fn list_ports(c: Config, token: str) -> (str, Vec<ListeningPort>) needs { Exec, std.sys.Env, std.sys.Fs } fails { Error } {
+    validate_target(token)?
+    let found = c.require(token)?
+    let reply = Remote.open().run(Endpoint.of(found), remote_script("fleet-ports", PORTS_SCRIPT))
+    let reason = match parse_ports(reply.stdout) {
+        .Listed(ports) => return (found.host.name.clone(), ports.clone()),
+        .NoTools => "neither ss nor lsof is available",
+        .Incomplete => {
+            let detail = printable_lines(reply.stderr.trim())
+            if reply.timed_out { "timed out" }
+            else if !detail.is_empty() { detail }
+            else if reply.code != 0 { "query exited ${reply.code}" }
+            else { "the listing was cut off" }
+        },
+    }
+    fail .Failed("fleet: could not list ports on ${found.host.name}: $reason")
+}

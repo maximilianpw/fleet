@@ -1,0 +1,49 @@
+/// Reads `tailscale status --json`.
+namespace fleet
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "PascalCase")
+pub struct Peer {
+    @std.Json(default)
+    host_name: str
+    @std.Json(default, rename: "DNSName")
+    dns_name: str
+    @std.Json(default)
+    online: bool
+    @std.Json(default)
+    active: bool
+    @std.Json(default)
+    cur_addr: str
+    @std.Json(default)
+    relay: str
+    @std.Json(default)
+    last_seen: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "PascalCase")
+pub struct Tailnet {
+    @std.Json(default)
+    backend_state: str
+    @std.Json(default)
+    peer: Map<str, Peer>
+}
+
+pub fn parse_tailnet(json: str) -> Option<Tailnet> { (try std.json.decode<Tailnet>(json)).ok() }
+
+const TAILSCALE_MACOS_APP: str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+
+/// `.None` unless Tailscale is running. While it is stopped or logged out it lists every peer as
+/// offline, which says nothing about the peers.
+pub fn read_tailnet() -> Option<Tailnet> needs { Exec } {
+    for program in ["tailscale", TAILSCALE_MACOS_APP] {
+        let call = Call { argv: [program.clone(), "status", "--json"], timeout: std.time.seconds(5), grace: std.time.seconds(1) }
+        let .Ok(reply) = try Exec.run(call) else { continue }
+        // It exits non-zero when logged out and still prints the JSON.
+        if parse_tailnet(reply.stdout) is .Some(net) {
+            let running = net.backend_state.is_empty() || net.backend_state == "Running"
+            return if running { .Some(net.clone()) } else { Option.None }
+        }
+    }
+    .None
+}

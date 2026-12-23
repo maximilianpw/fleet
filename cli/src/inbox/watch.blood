@@ -1,0 +1,73 @@
+/// `fleet inbox --watch`: the loop between keys and screen.
+namespace fleet
+
+priv fn watch_inbox(root: str) needs { Exec, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { Error } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail .Failed("fleet: --watch needs a terminal") }
+    try { with_screen({ => watch_loop(root)? })? } catch {
+        std.sys.IoError { kind, .. } => fail .Failed("fleet: terminal failed: ${kind.message()}"),
+        _ => ?,
+    }
+}
+
+/// Raw mode and the alternate screen for exactly `body`. The runtime also undoes both when a
+/// signal or a trap ends the process.
+priv fn with_screen<R>(body: || -> R from {} fails E) -> R needs { std.os.Libc } fails { std.sys.IoError, E } {
+    let code = std.os.term_exit_enter_raw(0, 1)
+    if code != 0 { fail std.sys.io_of(code, "tty") }
+    defer { let _ = std.os.term_exit_finish_for(1, 1) }
+    let _ = std.os.term_exit_step_for(1, 1, "\x1b[?1049h\x1b[?25l\x1b[2J", "\x1b[0m\x1b[?25h\x1b[?1049l")
+    body()?
+}
+
+const REFRESH_NS: u64 = 1_000_000_000
+
+priv fn watch_loop(root: str)
+    needs { Exec, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, Error } {
+    let view = InboxView {}
+    let inbox = read_inbox(root)?
+    let read_at = std.sys.Clock.now()
+    loop {
+        if std.sys.Clock.now() - read_at >= REFRESH_NS {
+            let fresh = read_inbox(root)?
+            view.follow(inbox, fresh)
+            inbox = fresh
+            read_at = std.sys.Clock.now()
+        }
+        let log = if view.log is .Some(id) { read_log(root, id, 0)?.0 } else { "" }
+        let size = try { std.os.term_winsize(1)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "tty") }
+        write_stdout(draw_inbox(view, inbox, log, size.cols.to_u64(), size.rows.to_u64()))?
+        for key in read_keys()? {
+            match view.press(key, inbox) {
+                .Nothing => (),
+                .Leave => return,
+                .AcknowledgeRow => {
+                    let job = read_job_at(root, inbox.rows[view.index].item.id)?
+                    if acknowledge_job(root, job)? {
+                        let _ = inbox.rows.try_remove(view.index)
+                        view.follow(Inbox { rows: [], warnings: [] }, inbox)
+                    }
+                },
+                .FocusRow => {
+                    if focus(inbox.rows[view.index]) { return }
+                    view.message = "Agent no longer available"
+                },
+            }
+        }
+    }
+}
+
+priv fn read_keys() -> Vec<Key> needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    if !input_within(1000)? { return [] }
+    if std.sys.Stdio.read_in(mut buf)? == 0 { return [.Quit] }
+    // A slow link can deliver an arrow key's ESC ahead of the rest.
+    if buf.len() < 3 && buf.view_of()[0] == 27 && input_within(30)? { let _ = std.sys.Stdio.read_in(mut buf)? }
+    parse_keys(buf.view_of())
+}
+
+priv fn input_within(ms: i32) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let fds = std.os.poll_batch(0, std.os.POLLIN)
+    try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), ms)? > 0 } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { false } else { fail std.sys.io_of(code, "tty") },
+    }
+}

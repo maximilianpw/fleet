@@ -1,0 +1,133 @@
+namespace fleet
+
+const PROBE_OK: str = "@fleet\nfleet $VERSION\n@tmux\nok\n@agents\n[]\n@end\n"
+
+fn reachable() -> World {
+    let w = both_running()
+    w.on(["fleet-probe"], said(0, PROBE_OK, ""))
+    w.on(["/dev/tcp/"], said(0, "", ""))
+    w.on(["workbox :"], said(0, "", ""))
+    w
+}
+
+fn workbox_report() -> str
+    needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks } fails { Error } {
+    let found = run_doctor(mac("launchd")?, ["workbox"])?
+    "${render_doctor(found, true, false)}${message_of(try doctor_verdict(found))}\n"
+}
+
+test "a healthy host lists what was checked and claims no more" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, std.tasks.PoolTasks, Exec.World(reachable()) } {
+        mac_files()?
+        assert workbox_report()? == """
+            SSH: reachable
+            tunnel $P1: supervisor=running local=owned remote=listening
+            tunnel $P2: supervisor=running local=owned remote=listening
+            tmux: ok
+            fleet: $VERSION
+            ok
+
+            """
+        for option in ["-n", "BatchMode=yes", "ConnectTimeout=10", "ControlMaster=no", "ForwardAgent=no"] {
+            assert Seen.calls()[0].contains(" $option ")
+        }
+    }
+}
+
+test "an app that is down is not blamed on the tunnel" {
+    let w = reachable()
+    w.on(["/dev/tcp/"], said(1, "", ""))
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, std.tasks.PoolTasks, Exec.World(move w) } {
+        mac_files()?
+        let text = workbox_report()?
+        assert text.contains("local=owned remote=down")
+        assert text.contains("unhealthy: remote app is not listening on workbox localhost:3000")
+        assert text.ends_with("\n1 \n")
+    }
+}
+
+test "a probe that could not run leaves the app's state unknown" {
+    let w = reachable()
+    w.on(["/dev/tcp/"], said(255, "", "connection reset"))
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, std.tasks.PoolTasks, Exec.World(move w) } {
+        mac_files()?
+        let text = workbox_report()?
+        assert text.contains("remote=unknown")
+        assert text.contains("(SSH/probe exit 255); app state unknown")
+        assert !text.contains("is not listening on workbox")
+    }
+}
+
+test "a refused key and a dead host differ, and neither is probed further" {
+    for (stderr, line, reason) in [
+        ("dev@workbox: Permission denied (publickey).", "SSH: auth failure", "unhealthy: SSH to workbox failed authentication"),
+        ("Host key verification failed.", "SSH: auth failure", "unhealthy: SSH to workbox failed authentication"),
+        ("ssh: Could not resolve hostname workbox", "SSH: unavailable", "unhealthy: SSH to workbox is unavailable"),
+        ("ssh: connect to host workbox port 22: Connection timed out", "SSH: unavailable", "unhealthy: SSH to workbox is unavailable"),
+    ] {
+        let w = both_running()
+        w.on(["ssh", "workbox :"], said(255, "", stderr))
+        provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, std.tasks.PoolTasks, Exec.World(move w) } {
+            mac_files()?
+            let text = workbox_report()?
+            assert text.contains(line) && text.contains(reason) && text.contains("remote=skipped")
+            assert count_calls("ssh ") == 1
+        }
+    }
+}
+
+test "a job that runs without its listener, or beside another one, is unhealthy" {
+    let w = reachable()
+    w.listeners.remove("$P1")
+    w.listeners.insert("$P2", [99])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, std.tasks.PoolTasks, Exec.World(move w) } {
+        mac_files()?
+        let text = workbox_report()?
+        assert text.contains("tunnel $P1: supervisor=running local=none remote=listening")
+        assert text.contains("unhealthy: managed tunnel for local port $P1 is not listening on 127.0.0.1")
+        assert text.contains("unhealthy: local port $P2 is occupied by an unrelated process")
+    }
+}
+
+test "a paused tunnel is not probed and is no failure" {
+    let w = reachable()
+    w.disabled.insert(tunnel_label(P1))
+    w.running.remove(tunnel_label(P1))
+    w.listeners.remove("$P1")
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, std.tasks.PoolTasks, Exec.World(move w) } {
+        mac_files()?
+        let text = workbox_report()?
+        assert text.contains("tunnel $P1: supervisor=paused local=none remote=skipped")
+        assert text.ends_with("\nok\n")
+        assert count_calls("/dev/tcp/localhost/3000") == 0
+    }
+}
+
+test "the current machine is checked without ssh" {
+    let w = World {}
+    w.on(["tmux"], said(0, "tmux 3.5a\n", ""))
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, std.tasks.PoolTasks, Exec.World(move w) } {
+        mac_files()?
+        let text = render_doctor(run_doctor(mac("launchd")?, ["laptop"])?, true, false)
+        assert text.starts_with("SSH: skipped (current machine)\nNo managed tunnels target laptop.\n")
+        assert count_calls("ssh ") == 0
+    }
+}
+
+test "without launchctl the ssh result is still reported" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, std.tasks.PoolTasks, Exec.World(reachable()) } {
+        let text = workbox_report()?
+        assert text == "SSH: reachable\n1 fleet: launchctl is required to manage Darwin tunnel jobs\n"
+    }
+}
+
+test "a remote without fleet is a warning, a remote without tmux is a failure" {
+    let w = reachable()
+    w.on(["fleet-probe"], said(0, "@fleet\nmissing\n@tmux\nmissing\n@agents\n@end\n", ""))
+    provide { std.sys.MemFs, std.sys.Env.Fixed(mac_env()?), std.sys.Net.Live, std.tasks.PoolTasks, Exec.World(move w) } {
+        mac_files()?
+        let text = workbox_report()?
+        assert text.contains("warning: fleet is not on the non-interactive SSH PATH of workbox")
+        assert text.contains("unhealthy: tmux command tmux is not available on workbox")
+    }
+}

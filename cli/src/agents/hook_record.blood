@@ -1,0 +1,134 @@
+/// Applies one report to the stored record.
+namespace fleet
+
+@derive(Eq)
+pub struct Seat {
+    pub pane: Option<str> = .None
+    pub server: Option<u32> = .None
+    pub session: Option<str> = .None
+    pub cwd: Option<str> = .None
+}
+
+const TEXT_LIMIT: u64 = 240
+
+pub fn set_record(dir: str, state: AgentState, report: Report, seat: Seat, now: u64) -> AgentRecord needs { std.sys.Fs } fails { Error } {
+    with_records(dir, { => update_record(dir, state, report, seat, now)? })?
+}
+
+priv fn update_record(dir: str, state: AgentState, given: Report, seat: Seat, now: u64) -> AgentRecord needs { std.sys.Fs } fails { Error } {
+    let agent = given.agent.clone()
+    let old_path: Option<str> = .None
+    // Outside tmux a report may leave out the agent's name. It then has to mean exactly one record.
+    if seat.pane.is_none() && given.session_id.is_some() {
+        for stored in read_records(dir)? {
+            let r = stored.record.clone()
+            if r.tmux_pane.is_some() || r.session_id != given.session_id || r.agent != (given.agent ?? r.agent) { continue }
+            if old_path.is_some() { fail bad_hook("ambiguous session, specify --agent") }
+            old_path = .Some(stored.path.clone())
+            agent = .Some(r.agent.clone())
+        }
+    }
+    let key = record_key(seat.pane, given.session_id, agent)?
+    let path = std.path.join(dir, "$key.json")
+    let old = previous_record(old_path ?? path, given, seat)
+    let r = AgentRecord {
+        version: RECORD_VERSION
+        key
+        agent: (agent ?? "agent").clone()
+        state
+        task: clip(given.task)
+        request: if state is .NeedsInput { clip(given.request) } else { Option.None }
+        message: if state is .Done || state is .Idle { clip(given.message) } else { Option.None }
+        session_id: given.session_id.clone()
+        transcript: given.transcript.clone()
+        resume_command: given.resume_command.clone()
+        cwd: given.cwd.clone()
+        tmux_session: seat.session.clone()
+        tmux_pane: seat.pane.clone()
+        tmux_server: seat.server
+        updated_at: now
+        revision: .Some(1)
+    }
+    if old is .Some(was) {
+        if agent.is_none() { r.agent = was.agent.clone() }
+        if r.task.is_none() { r.task = was.task.clone() }
+        if r.message.is_none() && (state is .Done || state is .Idle) { r.message = was.message.clone() }
+        if r.session_id.is_none() { r.session_id = was.session_id.clone() }
+        if r.transcript.is_none() { r.transcript = was.transcript.clone() }
+        if r.resume_command.is_none() { r.resume_command = was.resume_command.clone() }
+        if r.cwd.is_none() { r.cwd = was.cwd.clone() }
+        if r.tmux_session.is_none() { r.tmux_session = was.tmux_session.clone() }
+        if r.tmux_server.is_none() { r.tmux_server = was.tmux_server }
+        r.revision = .Some((was.revision ?? 0) + 1)
+    }
+    if r.cwd.is_none() { r.cwd = seat.cwd.clone() }
+    write_record(dir, r)?
+    if old_path is .Some(from) && from != path { remove_record(from)? }
+    r
+}
+
+/// `.None` when the pane or key now belongs to a different session or tmux server.
+priv fn previous_record(path: str, given: Report, seat: Seat) -> Option<AgentRecord> needs { std.sys.Fs } {
+    let old = read_record_at(path) ?? return .None
+    if old.session_id is .Some(a) && given.session_id is .Some(b) && a != b { return .None }
+    if old.tmux_server is .Some(a) && seat.server is .Some(b) && a != b { return .None }
+    .Some(old)
+}
+
+priv fn record_key(pane: Option<str>, session_id: Option<str>, agent: Option<str>) -> str fails { Error } {
+    if non_empty(pane) is .Some(id) { return "pane-${encode_key(id.replace("%", ""))}" }
+    let id = non_empty(session_id) ?? fail bad_hook("neither TMUX_PANE nor a session id is available to identify this agent")
+    "session-${encode_key(agent ?? "agent")}@${encode_key(id)}"
+}
+
+priv fn encode_key(raw: str) -> str {
+    let out = ""
+    let digits = "0123456789ABCDEF"
+    let bytes: [u8] = raw
+    for b in bytes {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' {
+            out.push_byte(b)
+        } else {
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push("%${digits[hi..hi + 1]}${digits[lo..lo + 1]}")
+        }
+    }
+    out
+}
+
+/// One line of bounded length, so a huge prompt cannot bloat state and no escape sequence is kept.
+priv fn clip(text: Option<str>) -> Option<str> {
+    let line = std.text.join(words(blank_controls(text ?? return .None)), " ")
+    let short = take_chars(line, TEXT_LIMIT)
+    .Some(if short.len() == line.len() { line } else { "${take_chars(line, TEXT_LIMIT - 1)}…" })
+}
+
+priv fn blank_controls(text: str) -> str {
+    let out = ""
+    for c in text.chars() { std.text.push_scalar(mut out, if is_control(c) { ' ' } else { c }) }
+    out
+}
+
+/// Every identity given must match: a late SessionEnd can arrive after its pane was reused.
+pub fn clear_record(dir: str, pane: Option<str>, session_id: Option<str>, agent: Option<str>) needs { std.sys.Fs } fails { Error } {
+    if pane.is_none() && session_id.is_none() {
+        fail bad_hook("neither TMUX_PANE nor a session id is available to identify this agent")
+    }
+    let exists = try { std.sys.Fs.exists(dir)? } catch { e => fail state_io_failed(dir, e) }
+    if !exists { return }
+    with_records(dir, { => remove_matching(dir, pane, session_id, agent)? })?
+}
+
+priv fn remove_matching(dir: str, pane: Option<str>, session_id: Option<str>, agent: Option<str>) needs { std.sys.Fs } fails { Error } {
+    let hit: Option<str> = .None
+    for stored in read_records(dir)? {
+        let r = stored.record.clone()
+        let same = (agent.is_none() || agent == .Some(r.agent)) && (pane.is_none() || pane == r.tmux_pane)
+            && (session_id.is_none() || session_id == r.session_id)
+        if !same { continue }
+        if hit.is_some() { fail bad_hook("ambiguous session, specify --agent or the original pane") }
+        hit = .Some(stored.path.clone())
+    }
+    if hit is .Some(path) { remove_record(path)? }
+}

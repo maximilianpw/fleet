@@ -1,0 +1,83 @@
+/// What a loaded configuration says, and which host a name or alias means.
+namespace fleet
+
+@derive(Eq)
+pub struct Config {
+    pub current_host: str
+    pub hosts: Vec<Host>
+    pub repo_aliases: Map<str, str>
+    pub supervisor: Supervisor
+    pub mappings: Vec<Mapping>
+}
+
+@derive(Eq)
+pub struct Host {
+    pub name: str
+    pub ssh_target: str
+    pub display_target: str
+    pub tmux_target: Option<str>
+    pub forward_target: str
+    pub tmux_command: str
+    pub tmux_session: str
+    pub aliases: Vec<str>
+    pub alias_targets: Map<str, AliasTargets>
+    pub os: str
+    pub role: str
+    pub user: str
+    pub client_enrolled: bool
+    pub gui: bool
+    pub long_running_agents: bool
+    pub t3code_port: Option<Port>
+    pub tailscale_name: Option<str>
+    pub repo_roots: Vec<str>
+}
+
+@derive(Eq)
+pub struct AliasTargets {
+    pub ssh_target: Option<str>
+    pub tmux_target: Option<str>
+    pub forward_target: Option<str>
+}
+
+@derive(Eq)
+pub struct Mapping {
+    pub host: str
+    pub local_port: Port
+    pub remote_port: Port
+    pub remote_host: str
+    pub label: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Supervisor { None, Launchd }
+
+/// A host with the overrides of the alias it was asked for already applied.
+@derive(Eq)
+pub struct Resolved {
+    pub host: Host
+    pub is_local: bool
+}
+
+pub fn Config.host(c: Config, name: str) -> Option<view Host> {
+    let i = c.hosts.find_index({ h => h.name == name }) ?? return .None
+    c.hosts.get_view(i)
+}
+
+pub fn Config.resolve(c: Config, token: str) -> Option<Resolved> {
+    if c.host(token) is .Some(h) {
+        return .Some(Resolved { host: h.to_owned(), is_local: h.name == c.current_host })
+    }
+    let i = c.hosts.find_index({ h => h.aliases.contains(token) }) ?? return .None
+    let host = c.hosts[i].clone()
+    if c.hosts[i].alias_targets.get_view(token) is .Some(over) {
+        host.ssh_target = (over.ssh_target ?? host.ssh_target).clone()
+        host.forward_target = (over.forward_target ?? host.forward_target).clone()
+        if over.tmux_target.is_some() { host.tmux_target = over.tmux_target.clone() }
+    }
+    let is_local = host.name == c.current_host
+    .Some(Resolved { host, is_local })
+}
+
+pub fn Config.require(c: Config, token: str) -> Resolved fails { Error } {
+    c.resolve(token) ?? fail Error.Invalid("fleet: unknown Fleet host: $token")
+}

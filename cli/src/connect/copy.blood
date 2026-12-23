@@ -1,0 +1,48 @@
+/// What `fleet copy` starts.
+namespace fleet
+
+priv enum CopyEnd { Local { path: str }, Remote { target: str, path: str } }
+
+/// One `scp` between this machine and a declared host. The paths stay argv, so no shell reads them.
+pub fn plan_copy(c: Config, source: str, destination: str, recursive: bool) -> Planned fails { Error } {
+    let from = copy_end(c, source, true)?
+    let to = copy_end(c, destination, false)?
+    if (from is .Local(_)) == (to is .Local(_)) {
+        fail .Invalid("fleet: copy requires exactly one local endpoint and one remote Fleet endpoint")
+    }
+    let argv: Vec<str> = if recursive { ["scp", "-r", "--"] } else { ["scp", "--"] }
+    argv.push(render_copy_end(from))
+    argv.push(render_copy_end(to))
+    Planned { argv, purpose: "copy a file between Fleet machines" }
+}
+
+priv fn copy_end(c: Config, raw: str, is_source: bool) -> CopyEnd fails { Error } {
+    if raw.is_empty() { fail .Invalid("fleet: copy paths must not be empty") }
+    if has_control(raw) { fail .Invalid("fleet: copy paths must not contain control characters") }
+    if remote_spec(raw) is .Some((host, path)) {
+        validate_target(host)?
+        let found = c.resolve(host) ?? fail Error.Invalid("fleet: copy remote host is not declared: $host")
+        if path.is_empty() && is_source { fail .Invalid("fleet: copy remote source requires HOST:PATH") }
+        if !found.is_local { return .Remote { target: found.host.ssh_target.clone(), path: path.clone() } }
+        if path.is_empty() { return .Local(".") }
+        // scp would read `a:b` as host `a`.
+        return .Local(if remote_spec(path).is_some() { "./$path" } else { path.clone() })
+    }
+    if !is_source && c.resolve(raw) is .Some(found) && !found.is_local {
+        return .Remote { target: found.host.ssh_target.clone(), path: "" }
+    }
+    .Local(raw.clone())
+}
+
+priv fn remote_spec(raw: str) -> Option<(str, str)> {
+    let (host, path) = split_once(raw, ":") ?? return .None
+    if host.is_empty() || host.contains("/") || host == "." || host == ".." { return .None }
+    .Some((host, path))
+}
+
+priv fn render_copy_end(end: CopyEnd) -> str {
+    match end {
+        .Local(path) => path.clone(),
+        .Remote { target, path } => "$target:$path",
+    }
+}

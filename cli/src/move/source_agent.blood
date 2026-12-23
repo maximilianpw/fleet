@@ -1,0 +1,70 @@
+/// The agent on the source: which one moves, and how it is ended.
+namespace fleet
+
+priv fn agents_on(s: Side, r: Remote) -> Vec<AgentRecord> needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let failed = "could not read agent state on ${s.name}"
+    if s.is_local {
+        return try { local_agents(agent_state_dir()?, tmux_panes(), now_secs())? } catch {
+            e => fail .Failed("fleet: $failed: ${e.message()}"),
+        }
+    }
+    let reply = r.run(s.at, remote_script("fleet-agents", "fleet agents --local --json"))
+    if !reply.success() {
+        fail .Failed("fleet: $failed: ${if reply.code == 127 { "fleet is not on the remote PATH" } else { printable_lines(reply.stderr.trim()) }}")
+    }
+    parse_agent_records(reply.stdout) ?? fail Error.Failed("fleet: $failed: `fleet agents --local --json` did not print a list of records")
+}
+
+priv fn live_in(agents: Vec<AgentRecord>, session: str) -> Vec<AgentRecord> {
+    agents.filter { a => (a.tmux_session ?? "") == session && !(a.state is .Gone) }
+}
+
+priv fn agent_to_move(s: Side, q: MoveRequest, r: Remote) -> AgentRecord needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let agents = live_in(agents_on(s, r)?, q.session)
+    if agents.is_empty() {
+        fail .Failed("fleet: no agent has reported from session '${q.session}' on ${s.name}; agents report through `fleet hook`")
+    }
+    if agents.len() > 1 { fail .Failed("fleet: session '${q.session}' on ${s.name} has ${agents.len()} agents; move needs exactly one") }
+    let agent = agents[0].clone()
+    if agent.state.is_busy() && !q.force {
+        fail .Failed("fleet: the agent in '${q.session}' is ${agent.state.label()}; wait for it to finish or pass --force")
+    }
+    agent
+}
+
+priv fn source_changed(s: Side, was: AgentRecord, session: str, r: Remote) -> Option<str> needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let agents = match (try agents_on(s, r)) {
+        .Ok(found) => live_in(found, session),
+        .Err(e) => return .Some("could not re-check the source agent (${e.message()})"),
+    }
+    if agents.is_empty() { return .Some("the source agent's pane is no longer in session $session") }
+    if agents.len() > 1 { return .Some("another agent joined the source session") }
+    if agents[0].state.is_busy() { return .Some("the source agent is still ${agents[0].state.label()}") }
+    if agents[0] != was { return .Some("the source agent changed or reported activity after its transcript was copied") }
+    .None
+}
+
+/// `.Some` with the reason when the source session is still there.
+priv fn end_source(s: Side, agent: AgentRecord, session: str, r: Remote) -> Option<str> needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if source_changed(s, agent, session, r) is .Some(why) { return .Some(why.clone()) }
+    let pane = (agent.tmux_pane ?? "").clone()
+    let server = agent.tmux_server ?? 0
+    if server == 0 || !pane.starts_with("%") || !is_decimal(pane[1..]) { return .Some("could not verify the source tmux identity") }
+    let reply = r.run(s.at, stop_script(s.tmux, session, server, pane))
+    if !reply.success() {
+        let detail = printable_lines(reply.stderr.trim())
+        return .Some(if detail.is_empty() { "could not end the source session" } else { "could not end the source session: $detail" })
+    }
+    if s.is_local && agent.session_id.is_some() && (try agent_state_dir()) is .Ok(dir) {
+        let _ = try clear_record(dir, .Some(pane), agent.session_id, .None)
+    }
+    .None
+}
+
+/// Kills one verified pane, not the session: an editor someone split into it must survive.
+const SOURCE_STOP: str = r#"panes=$("$tmux" list-panes -s -t "=$session" -F '#{pid} #{pane_id} #{session_name}') || exit 1; [ "$panes" = "$expected" ] || { echo 'source pane changed or session is shared' >&2; exit 1; }; "$tmux" kill-pane -t "$pane""#
+
+pub fn stop_script(tmux: str, session: str, server: u32, pane: str) -> str {
+    let vars = shell_vars([("tmux", tmux.clone()), ("session", session.clone()), ("pane", pane.clone()), ("expected", "$server $pane $session")])
+    remote_script("fleet-stop", "$vars$SOURCE_STOP")
+}

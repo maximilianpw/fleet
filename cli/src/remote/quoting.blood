@@ -1,0 +1,28 @@
+/// Getting a script and its values to `sh` unchanged. A login shell may be fish, so each script
+/// travels as one `sh -c '...'` word that both kinds of shell parse the same way. That holds only
+/// while the text has no backslash, so check values with `validate_script_value` first.
+namespace fleet
+
+/// Non-interactive SSH sessions often skip the profile that adds the Nix and Homebrew tools.
+const REMOTE_PATH: str = r#"PATH="$PATH:$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin"; export PATH"#
+
+/// The leading `: name;` does nothing in the shell. It names the query in logs and to test doubles.
+pub fn remote_script(name: str, body: str) -> str { ": $name; $REMOTE_PATH; $body" }
+
+/// `name='value'; ` for each pair, so a script stays a constant that reads its inputs as variables.
+pub fn shell_vars(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in pairs { out.push("$name=${sh_quote(value)}; ") }
+    out
+}
+
+pub fn wrap_script(script: str) -> str { "sh -c '${script.replace("'", r"'\''")}'" }
+
+/// A POSIX literal for a value inside a script. The double-quoted quote avoids a backslash.
+pub fn sh_quote(value: str) -> str { "'${value.replace("'", r#"'"'"'"#)}'" }
+
+pub fn validate_script_value(value: str) fails { Error } {
+    if value.contains("\\") || has_control(value) {
+        fail .Invalid("fleet: value contains a backslash or control character and cannot be sent to a remote shell: ${std.text.fmt_quoted(value)}")
+    }
+}

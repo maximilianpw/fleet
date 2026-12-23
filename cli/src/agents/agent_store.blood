@@ -1,0 +1,60 @@
+/// One JSON file per agent in `$XDG_STATE_HOME/fleet/agents`, keyed by its tmux pane, or by session
+/// id outside tmux.
+namespace fleet
+
+pub fn agent_state_dir() -> str needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(dir) { return std.path.join(dir, "fleet/agents") }
+    let home = std.sys.Env.var_non_empty("HOME") ?? fail Error.Failed("fleet: HOME and XDG_STATE_HOME are unset; cannot locate agent state")
+    std.path.join(home, ".local/state/fleet/agents")
+}
+
+pub fn state_io_failed(path: str, e: std.sys.IoError) -> Error {
+    .Failed("fleet: agent state I/O failed for $path: ${e.kind.message()}")
+}
+
+/// Holds the lock that `hook` and the stale-record sweep share.
+pub fn with_records<R>(dir: str, body: || -> R from { body } fails E) -> R needs { std.sys.Fs } fails { Error, E } {
+    let lock = std.path.join(dir, ".lock")
+    try {
+        make_private_dir(dir)?
+        std.sys.Fs.with_lock(lock, .Exclusive, body)?
+    } catch {
+        std.sys.IoError { kind, path } => fail state_io_failed(dir, std.sys.IoError { kind, path: path.clone() }),
+        _ => ?,
+    }
+}
+
+pub struct StoredRecord { pub path: str, pub record: AgentRecord }
+
+pub fn read_record_at(path: str) -> Option<AgentRecord> needs { std.sys.Fs } {
+    readable_record((try std.sys.Fs.read_text(path)).ok() ?? return .None)
+}
+
+priv fn is_record_name(name: str) -> bool { name.ends_with(".json") && !name.starts_with(".") }
+
+pub fn read_records(dir: str) -> Vec<StoredRecord> needs { std.sys.Fs } fails { Error } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        e => fail state_io_failed(dir, e),
+    }
+    let out: Vec<StoredRecord> = []
+    for entry in entries {
+        if !is_record_name(entry.name) { continue }
+        let path = std.path.join(dir, entry.name)
+        if read_record_at(path) is .Some(record) { out.push(StoredRecord { path, record: record.clone() }) }
+    }
+    out.sort_by_key({ s => (s.record.tmux_session.clone(), s.record.key.clone()) })
+    out
+}
+
+pub fn write_record(dir: str, record: AgentRecord) needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, "${record.key}.json")
+    try { std.sys.Fs.write_atomic(path, pretty(record))? } catch { e => fail state_io_failed(path, e) }
+}
+
+pub fn remove_record(path: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => (),
+        e => fail state_io_failed(path, e),
+    }
+}

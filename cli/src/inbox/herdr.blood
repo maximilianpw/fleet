@@ -1,0 +1,46 @@
+/// Asks Herdr for its agent panes and focuses one.
+namespace fleet
+
+@derive(Eq, std.Json)
+pub struct HerdrPane {
+    pub pane_id: str
+    pub terminal_id: str
+    pub agent: str
+    pub agent_status: str
+    pub cwd: Option<str>
+    pub foreground_cwd: Option<str>
+    pub agent_session: Option<HerdrSession>
+}
+
+@derive(Eq, std.Json)
+pub struct HerdrSession { pub kind: str, pub value: str }
+
+@derive(std.Json)
+priv struct HerdrReply { result: HerdrAgents }
+
+@derive(std.Json)
+priv struct HerdrAgents { agents: Vec<HerdrPane> }
+
+priv fn herdr(args: Vec<str>) -> Option<str> needs { Exec } {
+    let argv: Vec<str> = ["herdr"]
+    argv.append_cloned(args)
+    let reply = (try Exec.run(Call { argv, timeout: std.time.seconds(2), grace: std.time.millis(100) })).ok() ?? return .None
+    if reply.success() { .Some(reply.stdout.clone()) } else { .None }
+}
+
+priv fn herdr_panes() -> Option<Vec<HerdrPane>> needs { Exec, std.sys.Env } {
+    if std.sys.Env.var("HERDR_ENV") != Option.Some("1") { return .Some([]) }
+    let text = herdr(["agent", "list"]) ?? return .None
+    let reply = (try std.json.decode<HerdrReply>(text)).ok() ?? return .None
+    .Some(reply.result.agents.clone())
+}
+
+priv fn focus(row: InboxRow) -> bool needs { Exec, std.sys.Env } {
+    let .HerdrPane { terminal, session } = row.target else { return false }
+    for p in herdr_panes() ?? return false {
+        if p.pane_id == row.item.id && p.terminal_id == terminal && p.agent_session == session && p.agent == row.item.name {
+            return herdr(["agent", "focus", p.pane_id.clone()]).is_some()
+        }
+    }
+    false
+}

@@ -1,0 +1,68 @@
+/// `fleet repos` as text.
+namespace fleet
+
+pub fn render_repos(c: Config, hosts: Vec<HostScan>, view: RepoView) -> str {
+    let out = if view is .Checkout(true) {
+        "Origin check requested. Ahead/behind still use cached refs.\n"
+    } else {
+        "Ahead/behind use cached refs only; remotes not verified.\n"
+    }
+    if hosts.is_empty() { out.push("No matching hosts.\n") }
+    let grouped: Set<str> = Set.new()
+    if view is .Compare || view is .Status {
+        for g in compare_repos(c, hosts) {
+            if view is .Status && g.comparison != "different_heads" { continue }
+            out.push("${g.origin}  ${g.comparison.replace("_", " ")}\n")
+            for x in g.members {
+                let _ = grouped.insert("${x.host}:${x.path}")
+                let alias = if c.repo_aliases.contains(x.git.origin) { "  (origin alias)" } else { "" }
+                out.push("  ${printable(x.host)}:${printable(x.path)}  ${x.git.summary(false)}$alias\n")
+            }
+        }
+    }
+    let collapsed: u64 = 0
+    for h in hosts {
+        let host = printable(h.host)
+        let .Scanned(found) = h.scan else {
+            out.push("$host: ${scan_note(h.scan)}\n")
+            continue
+        }
+        for x in found.checkouts {
+            if grouped.contains("${h.host}:${x.path}") { continue }
+            match x.git {
+                .Error(reason) => out.push("$host:${printable(x.path)}  Git status unavailable: $reason\n"),
+                .Read(git) => {
+                    if view is .Status && git.matches_cache() { collapsed += 1; continue }
+                    let text = match view {
+                        .Doctor | .Checkout(_) => git.verdict(),
+                        _ => git.summary(view is .Compare),
+                    }
+                    out.push("$host:${printable(x.path)}  $text\n")
+                    if x.details is .Some(details) { out.push(details.render()) }
+                },
+            }
+        }
+        for root in found.unavailable_roots { out.push("$host:${printable(root)}  root unavailable\n") }
+        for root in found.truncated_roots { out.push("$host:${printable(root)}  Discovery truncated; narrow --root.\n") }
+        if found.timed_out { out.push("$host: partial scan (timed out)\n") }
+        else if found.checkouts.is_empty() && found.unavailable_roots.is_empty() && found.truncated_roots.is_empty() {
+            out.push("$host: No checkouts found.\n")
+        }
+    }
+    if collapsed > 0 {
+        out.push("$collapsed clean checkout(s) match their own cache. Use --all to list them or compare to check HEADs.\n")
+    }
+    out
+}
+
+priv fn scan_note(s: Scan) -> str {
+    match s {
+        .Unconfigured => "no repo_roots configured (use --root)",
+        .Offline => "offline (skipped)",
+        .Unreachable => "unreachable",
+        .Auth => "SSH authentication failed",
+        .Timeout => "query timed out",
+        .NoGit => "Git not found",
+        .ProbeFailed | .Scanned(_) => "repository probe failed",
+    }
+}

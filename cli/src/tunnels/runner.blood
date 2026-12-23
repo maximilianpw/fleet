@@ -1,0 +1,109 @@
+/// The process launchd supervises for one tunnel. It owns at most one `ssh`, proves that ssh
+/// holds the local port, and starts another when it ends. It signals only that child.
+namespace fleet
+
+pub struct RunnerSetup {
+    pub startup: std.time.Duration = std.time.seconds(45)
+    pub check: std.time.Duration = std.time.seconds(3)
+    pub retry: std.time.Duration = std.time.seconds(30)
+    pub ssh: str = "ssh"
+    pub lsof: str = "lsof"
+}
+
+pub struct RunnerJob { pub port: Port, pub ssh_args: Vec<str> }
+
+pub fn parse_runner(args: Vec<str>) -> RunnerJob fails { Error } {
+    let raw = args.get_view(0) ?? fail Error.Invalid("fleet-tunnel-runner: local port required")
+    let port = (try Port.parse(raw)).ok() ?? fail Error.Invalid("fleet-tunnel-runner: invalid local port: $raw")
+    RunnerJob { port, ssh_args: args.slice(1, args.len()) }
+}
+
+const RUNNER_POLL_NS: u64 = 50_000_000
+
+pub fn run_tunnel(job: RunnerJob, setup: RunnerSetup) -> u8
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try signals.close() }
+    loop {
+        if run_ssh_once(job, setup, signals) is .Some(status) { return status }
+        let until = std.sys.Clock.now() + setup.retry.ns.to_u64()
+        while std.sys.Clock.now() < until {
+            if caught(signals)? is .Some(status) { return status }
+            std.sys.Clock.sleep(std.time.nanos(RUNNER_POLL_NS))
+        }
+    }
+}
+
+priv fn caught(signals: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Signals } fails { std.sys.IoError } {
+    let signal = std.sys.Signals.try_recv(signals)? ?? return .None
+    .Some((128 + signal.number()).to_u8())
+}
+
+priv fn note(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("fleet-tunnel-runner: $text") }
+
+/// `.Some` when a signal ended the runner, `.None` to start another ssh.
+priv fn run_ssh_once(job: RunnerJob, setup: RunnerSetup, signals: std.sys.SignalWatcher) -> Option<u8>
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Clock } {
+    let argv: Vec<str> = [setup.ssh.clone()]
+    argv.append_cloned(job.ssh_args)
+    let child = try {
+        std.sys.spawn_io(command_of(argv, []), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    } catch {
+        e => { note("failed to spawn ssh: ${e.kind.message()}; retrying"); return .None },
+    }
+    let check_at = std.sys.Clock.now() + setup.startup.ns.to_u64()
+    let checked = false
+    let ended: Result<Option<u8>, std.sys.IoError> = try {
+        loop {
+            if caught(signals)? is .Some(status) { break Option.Some(status) }
+            if child.wait_within(RUNNER_POLL_NS)? is .Some(exit) {
+                if caught(signals)? is .Some(status) { break Option.Some(status) }
+                note("ssh exited with status ${exit_status(exit)}; retrying")
+                break Option.None
+            }
+            if checked || std.sys.Clock.now() < check_at { continue }
+            checked = true
+            match check_listener(child.pid(), job.port, setup, signals) {
+                .Holds => (),
+                // ExitOnForwardFailure still ends an ssh that could not bind the port.
+                .CannotCheck(reason) => note("cannot run the listener check ($reason); keeping ssh without it"),
+                .Signalled(status) => break Option.Some(status),
+                .Missing => {
+                    note("ssh did not own the expected listener; retrying")
+                    break Option.None
+                },
+            }
+        }
+    }
+    child.abort()
+    match ended {
+        .Ok(outcome) => outcome,
+        .Err(e) => { note("wait failed: ${e.kind.message()}"); .None },
+    }
+}
+
+priv enum ListenerCheck { Holds, Missing, CannotCheck { reason: str }, Signalled { status: u8 } }
+
+/// Its own wait loop, because launchd's TERM must not sit behind a stuck `lsof`.
+priv fn check_listener(pid: u32, port: Port, setup: RunnerSetup, signals: std.sys.SignalWatcher) -> ListenerCheck
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock } {
+    let argv: Vec<str> = [setup.lsof.clone(), "-nP", "-a", "-p", "$pid", "-iTCP@127.0.0.1:$port", "-sTCP:LISTEN", "-t"]
+    let child = try {
+        std.sys.spawn_io(command_of(argv, []), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+    } catch { e => return .CannotCheck(e.kind.message()) }
+    let until = std.sys.Clock.now() + setup.check.ns.to_u64()
+    let answer: Result<ListenerCheck, std.sys.IoError> = try {
+        loop {
+            if caught(signals)? is .Some(status) { break ListenerCheck.Signalled(status) }
+            if child.wait_within(RUNNER_POLL_NS)? is .Some(exit) {
+                break if exit_status(exit) == 0 { ListenerCheck.Holds } else { ListenerCheck.Missing }
+            }
+            if std.sys.Clock.now() >= until { break ListenerCheck.Missing }
+        }
+    }
+    child.abort()
+    match move answer {
+        .Ok(found) => found,
+        .Err(e) => .CannotCheck(e.kind.message()),
+    }
+}

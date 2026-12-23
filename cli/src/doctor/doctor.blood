@@ -1,0 +1,39 @@
+/// `fleet doctor`: runs the checks on each host and decides whether it is healthy.
+namespace fleet
+
+pub fn run_doctor(c: Config, hosts: Vec<str>) -> Vec<Diagnosis>
+    needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks } fails { Error } {
+    let at = seating()?
+    let blocked: Option<Error> = if c.supervisor is .Launchd { (try require_launchctl()).err() } else { .None }
+    let r = Remote.open()
+    let found: Vec<Resolved> = []
+    for name in hosts { found.push(c.require(name)?) }
+    std.tasks.for_n_bounded(found.len(), FAN_OUT, { i => diagnose(c, found[i], at.uid, blocked, r) })
+}
+
+pub fn diagnose(c: Config, found: Resolved, uid: u32, blocked: Option<Error>, r: Remote) -> Diagnosis needs { Exec, std.sys.Net } {
+    let d = Diagnosis { host: found.host.name.clone(), findings: [], stopped: .None }
+    let ssh = ssh_state(found)
+    d.findings.push(.Ssh(ssh))
+    match ssh {
+        .Auth => d.findings.push(.Unhealthy("SSH to ${d.host} failed authentication")),
+        .Unavailable => d.findings.push(.Unhealthy("SSH to ${d.host} is unavailable")),
+        _ => (),
+    }
+    if blocked.is_some() {
+        d.stopped = blocked.clone()
+        return d
+    }
+    check_tunnels(c, found, uid, ssh is .Reachable, mut d.findings)
+    if ssh is .Reachable || ssh is .Skipped { check_tools(found, r, mut d.findings) }
+    d
+}
+
+pub fn doctor_verdict(all: Vec<Diagnosis>) fails { Error } {
+    let healthy = true
+    for d in all {
+        if d.stopped is .Some(e) { fail e.clone() }
+        healthy = healthy && d.healthy()
+    }
+    if !healthy { fail quiet_exit(1) }
+}

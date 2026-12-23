@@ -1,0 +1,56 @@
+/// What a check can find. Refused key, dead host, app not listening and "could not tell" are four
+/// different answers.
+namespace fleet
+
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum Finding {
+    Ssh { state: SshState }
+    Note { text: str }
+    Tunnel { local_port: u16, supervisor: str, local: str, remote: str }
+    Unhealthy { text: str }
+    Tmux { command: str, available: Option<bool> }
+    Fleet { version: Option<str> }
+    CuaDriver { version: Option<str> }
+    Warning { text: str }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SshState { Skipped, Reachable, Auth, Unavailable }
+
+pub fn Finding.line(f: Finding) -> str {
+    match f {
+        .Ssh(state) => match state {
+            .Skipped => "SSH: skipped (current machine)",
+            .Reachable => "SSH: reachable",
+            .Auth => "SSH: auth failure",
+            .Unavailable => "SSH: unavailable",
+        },
+        .Note(text) => text.clone(),
+        .Tunnel { local_port, supervisor, local, remote } => "tunnel $local_port: supervisor=$supervisor local=$local remote=$remote",
+        .Unhealthy(text) => "unhealthy: $text",
+        .Tmux { available, .. } => match available {
+            .Some(true) => "tmux: ok",
+            .Some(false) => "tmux: missing",
+            .None => "tmux: unknown",
+        },
+        .Fleet(version) => "fleet: ${printable(version ?? "missing")}",
+        .CuaDriver(version) => "cua-driver: ${printable(version ?? "missing")}",
+        .Warning(text) => "warning: ${printable_lines(text)}",
+    }
+}
+
+/// `stopped` is an error that ended the checks early. What was found before it still counts.
+@derive(Eq)
+pub struct Diagnosis { pub host: str, pub findings: Vec<Finding>, pub stopped: Option<Error> }
+
+pub fn Diagnosis.healthy(d: Diagnosis) -> bool {
+    d.stopped.is_none() && d.findings.find_index({ f => f is .Unhealthy(_) }).is_none()
+}
+
+pub fn Diagnosis.render(d: Diagnosis) -> str {
+    let out = ""
+    for f in d.findings { out.push("${f.line()}\n") }
+    out
+}

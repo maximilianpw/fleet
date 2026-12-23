@@ -1,0 +1,22 @@
+/// Which repository a checkout is of, however its origin URL is written.
+namespace fleet
+
+pub fn canonical_origin(c: Config, origin: str) -> str { c.repo_aliases.get_cloned(origin) ?? origin.clone() }
+
+/// `host/owner/repo` with a lowercase host, or a Tangled DID as the first path part.
+pub fn is_repo_identity(text: str) -> bool {
+    let (host, path) = split_once(text, "/") ?? return false
+    if host.is_empty() || !std.text.is_ascii_alnum(host.byte(0)) || !is_lower_or_digit(host, ".-") { return false }
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let part: view str = parts[i]
+        if i == 0 && part.starts_with("did:plc:") {
+            if part.len() != 32 || part[8..].find_byte_from(0, { b => !(b >= 'a' && b <= 'z') && !(b >= '2' && b <= '7') }).is_some() { return false }
+        } else if part == "." || part == ".." || !made_of(part, "-_.~") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_lower_or_digit(text: str, extra: str) -> bool { made_of(text, extra) && std.text.ascii_lower_str(text) == text }

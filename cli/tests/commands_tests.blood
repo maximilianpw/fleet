@@ -1,0 +1,280 @@
+namespace fleet
+
+fn row_of(text: str, host: str) -> str {
+    for line in text.lines() { if line.starts_with(host) { return line.clone() } }
+    ""
+}
+
+test "status shows presence, sessions and agents, and leaves offline hosts alone" {
+    let w = tailnet_world()
+    w.on(["workbox", "fleet-probe"], probe_of(WAITING_AGENT))
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move w) } {
+        three_hosts()?
+        let got = fleet(["status"])?
+        assert got.code == 0
+        assert got.err == ""
+        assert row_of(got.out, "laptop").contains("self")
+        let workbox = row_of(got.out, "workbox ")
+        for part in ["online", "direct", "main*,agents", "▲ needs you 1"] { assert workbox.contains(part) }
+        let studio = row_of(got.out, "studio")
+        assert studio.contains("offline")
+        assert studio.contains("seen 2026-10-01 08:30")
+        assert got.out.contains("permission: Bash")
+        assert count_calls("ssh ") == 1
+    }
+}
+
+test "status as JSON for the hosts a filter selects" {
+    let w = tailnet_world()
+    w.on(["workbox", "fleet-probe"], probe_of("[]"))
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move w) } {
+        three_hosts()?
+        let got = fleet(["status", "--where", "online,!local", "--json"])?
+        assert got.code == 0
+        let v = std.json.Value.parse(got.out)?
+        assert v.get("hosts")?.len() == 1
+        assert got.out.contains("\"host\": \"workbox\"")
+        assert got.out.contains("\"state\": \"online\"")
+    }
+}
+
+test "a host that refuses, or has no fleet, is a row and not a failure" {
+    let w = tailnet_world()
+    w.on(["workbox", "fleet-probe"], said(255, "", "Permission denied (publickey).\n"))
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move w) } {
+        three_hosts()?
+        let got = fleet(["status", "workbox"])?
+        assert got.code == 0
+        assert got.out.contains("ssh auth failure")
+    }
+    let bare = tailnet_world()
+    bare.on(["workbox", "fleet-probe"], said(0, "@fleet\nmissing\n@tmux\nok\n@agents\n@end\n", ""))
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move bare) } {
+        three_hosts()?
+        let got = fleet(["agents", "workbox"])?
+        assert got.code == 0
+        assert got.out.contains("workbox: fleet is not on the remote PATH")
+    }
+}
+
+test "remote text cannot write escape sequences to the terminal" {
+    let agent = WAITING_AGENT.replace("permission: Bash", r"evil\u001b[31mred").replace("\"agent\":\"claude\"", r#""agent":"cl\u0007de""#)
+    let w = tailnet_world()
+    w.on(["workbox", "fleet-probe"], probe_of(agent))
+    w.on(["workbox", "fleet-ports"], said(0, "@ss\nLISTEN 0 4096 127.0.0.1:5173 0.0.0.0:* users:((\"no\x1b[2Jde\",pid=812,fd=21))\n@end\n", ""))
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move w) } {
+        three_hosts()?
+        let agents = fleet(["agents", "workbox"])?.out
+        assert agents.contains("evil?[31mred")
+        assert !agents.contains("\x1b")
+        assert !agents.contains("\x07")
+        let ports = fleet(["ports", "workbox"])?.out
+        assert ports.contains("no?[2Jde")
+        assert !ports.contains("\x1b")
+        assert fleet(["ports", "workbox", "--json"])?.out.contains(r"no\u001b[2Jde")
+    }
+}
+
+test "pick prints hosts by what they are, and never nothing" {
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(tailnet_world()) } {
+        three_hosts()?
+        assert fleet(["pick", "--where", "long_running_agents"])?.out == "studio\n"
+        assert fleet(["pick", "--where", "online,!local"])?.out == "workbox\n"
+        assert fleet(["pick", "--where", "long_running_agents", "--all"])?.out == "studio\nworkbox\n"
+        let none = fleet(["pick", "--where", "os=plan9"])?
+        assert none.code == 1
+        assert none.err.contains("no host matches")
+        let wrong = fleet(["pick", "--where", "colour=blue"])?
+        assert wrong.code == 2
+        assert wrong.err.contains("unknown --where key")
+    }
+}
+
+test "ports lists listeners, and a listing that was cut off is an error" {
+    let listing = "@ss\nLISTEN 0 4096 127.0.0.1:5173 0.0.0.0:* users:((\"node\",pid=812,fd=21))\n"
+    let w = World {}
+    w.on(["fleet-ports"], said(1, "@lsof\n@end\n", ""))
+    w.once(["fleet-ports"], said(255, listing, ""))
+    w.once(["fleet-ports"], said(0, "$listing@end\n", ""))
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move w) } {
+        three_hosts()?
+        let whole = fleet(["ports", "dev"])?
+        assert whole.code == 0
+        for part in ["5173    127.0.0.1", "node (812)", "fleet forward workbox 5173 5173"] { assert whole.out.contains(part) }
+        let torn = fleet(["ports", "dev"])?
+        assert torn.code == 1
+        assert torn.err.contains("could not list ports on workbox")
+        assert torn.out == ""
+        let empty = fleet(["ports", "dev"])?
+        assert empty.code == 0
+        assert empty.out.contains("No listening TCP ports reported on workbox.")
+    }
+}
+
+test "doctor for one name prints bare lines, and for a filter a headed list" {
+    let w = tailnet_world()
+    w.on(["workbox", "fleet-probe"], probe_of("[]"))
+    w.on(["workbox :"], said(0, "", ""))
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move w) } {
+        three_hosts()?
+        let one = fleet(["doctor", "dev"])?
+        assert one.code == 0
+        assert one.out.starts_with("SSH: reachable\nNo managed tunnels configured on this host.\ntmux: ok\n")
+        assert fleet(["doctor", "--where", "os=linux"])?.out.starts_with("== workbox ==\n")
+        assert std.json.Value.parse(fleet(["doctor", "--where", "os=linux", "--json"])?.out)?.len() == 1
+        assert count_calls("fleet-cua") == 0
+    }
+}
+
+test "doctor looks for the GUI driver only where there is a GUI" {
+    let w = World {}
+    w.on(["studio :"], said(0, "", ""))
+    w.on(["studio", "fleet-probe"], probe_of("[]"))
+    w.on(["studio", "fleet-cua"], said(0, "missing\n", ""))
+    w.once(["studio", "fleet-cua"], said(0, "cua-driver 0.56.8\n", ""))
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move w) } {
+        three_hosts()?
+        assert fleet(["doctor", "studio"])?.out.contains("cua-driver: 0.56.8")
+        let missing = fleet(["doctor", "studio", "--json"])?
+        assert missing.code == 0
+        assert missing.out.contains("fleet computer needs it")
+    }
+}
+
+test "an unknown host stops before anything is run" {
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(World {}) } {
+        three_hosts()?
+        for args in [["doctor", "nope"], ["ports", "nope"], ["status", "nope"]] {
+            let list: Vec<str> = [a.clone() for a in args]
+            assert fleet(list)?.code == 2
+        }
+        assert count_calls("ssh") == 0
+    }
+}
+
+test "forwards are listed from the process table and stopped by PID" {
+    let w = World {}
+    w.on(["ps"], said(0, "4242 ssh -N -L 127.0.0.1:3000:localhost:3000 workbox\n4243 ssh -L3001:localhost:3001 workbox\n1 init\n", ""))
+    w.on(["kill"], said(0, "", ""))
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(move w) } {
+        three_hosts()?
+        let all = fleet(["forward", "list", "--json"])?
+        assert all.out.contains("4242")
+        assert all.out.contains("\"local_port\": 3001")
+        assert !fleet(["forward", "ls", "3001"])?.out.contains("4242")
+        let stopped = fleet(["forward", "rm", "4242"])?
+        assert stopped.out == "fleet: stopped SSH forward process 4242\n"
+        assert count_calls("kill") == 1
+        let other = fleet(["forward", "stop", "1"])?
+        assert other.code != 0
+        assert count_calls("kill") == 1
+        let taken = fleet(["forward", "workbox", "3000", "3000"])?
+        assert taken.code == 1
+        assert taken.err.contains("3000")
+    }
+}
+
+/// tmux, seen from pane `%9` of session `agents`.
+fn pane_world() -> World {
+    let w = World {}
+    w.on(["tmux display-message"], said(0, "4242 agents\n", ""))
+    w.on(["tmux list-panes"], said(0, "4242 %9 agents\n", ""))
+    w
+}
+
+test "what a hook reports, agents lists" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-hook")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        provide { DiskBench, std.sys.Env.Fixed(home_env([("TMUX_PANE", "%9"), ("XDG_STATE_HOME", scratch.join("s1")?)])?), Exec.World(pane_world()) } {
+            std.sys.Stdio.CaptureControl.feed_text(r#"{"session_id":"s1","prompt":"ship the release","cwd":"/repo","transcript_path":"/t.jsonl"}"#)
+            let set = fleet(["hook", "set", "--state", "running", "--agent", "claude", "--from-hook-json"])?
+            assert set.err == ""
+            assert set.code == 0
+            let listed = parse_agent_records(fleet(["agents", "--local", "--json"])?.out) ?? []
+            assert listed.len() == 1
+            assert listed[0].state is .Running
+            assert listed[0].tmux_session == Option.Some("agents")
+            assert listed[0].task == Option.Some("ship the release")
+            assert listed[0].transcript == Option.Some("/t.jsonl")
+            assert fleet(["hook", "clear"])?.code == 0
+            assert fleet(["agents", "--local", "--json"])?.out.trim() == "[]"
+        }
+    }
+}
+
+test "a hook never exits 2, whatever it is given" {
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(World {}) } {
+        assert fleet(["hook", "--config"])?.code == 1
+        assert fleet(["--config", "x", "hook", "--config"])?.code == 1
+        let unknown = fleet(["hook", "set", "--state", "sleeping"])?
+        assert unknown.code == 1
+        assert unknown.err.contains("unknown state")
+        assert fleet(["list", "--bogus"])?.code == 2
+    }
+}
+
+test "a late clear, or an id that looks alike, cannot erase another agent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-hook")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        provide { DiskBench, std.sys.Env.Fixed(home_env([("TMUX_PANE", "%9"), ("XDG_STATE_HOME", scratch.join("s1")?)])?), Exec.World(pane_world()) } {
+            for id in ["old", "new"] { assert fleet(["hook", "set", "--state", "needs-input", "--session-id", id.clone()])?.code == 0 }
+            assert fleet(["hook", "clear", "--session-id", "old"])?.code == 0
+            let left = parse_agent_records(fleet(["agents", "--local", "--json"])?.out) ?? []
+            assert left.len() == 1
+            assert left[0].session_id == Option.Some("new")
+        }
+        provide { DiskBench, std.sys.Env.Fixed(home_env([("XDG_STATE_HOME", scratch.join("s2")?)])?), Exec.World(World {}) } {
+            for id in ["demo/one", "demo:one", "demo_one"] { assert fleet(["hook", "set", "--state", "done", "--session-id", id.clone()])?.code == 0 }
+            assert (parse_agent_records(fleet(["agents", "--local", "--json"])?.out) ?? []).len() == 3
+        }
+    }
+}
+
+test "one session id used by two agents must be told apart to be cleared" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-hook")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        provide { DiskBench, std.sys.Env.Fixed(home_env([("XDG_STATE_HOME", scratch.join("s1")?)])?), Exec.World(World {}) } {
+            for agent in ["pi", "codex"] { assert fleet(["hook", "set", "--agent", agent.clone(), "--session-id", "abc", "--state", "idle"])?.code == 0 }
+            assert fleet(["hook", "clear", "--session-id", "abc"])?.code == 1
+            assert fleet(["hook", "clear", "--agent", "pi", "--session-id", "abc"])?.code == 0
+            assert fleet(["hook", "set", "--session-id", "abc", "--state", "running"])?.code == 0
+            let left = parse_agent_records(fleet(["agents", "--local", "--json"])?.out) ?? []
+            assert left.len() == 1
+            assert left[0].agent == "codex"
+            assert left[0].state is .Running
+        }
+    }
+}
+
+test "desktop access is refused to unattended work before the configuration is read" {
+    provide { Bench, std.sys.Env.Fixed(home_env([("FLEET_UNATTENDED", "1")])?), Exec.World(World {}) } {
+        let got = fleet(["computer", "laptop"])?
+        assert got.code == 1
+        assert got.err.contains("unattended")
+    }
+}
+
+test "help, version and completions need no configuration, and everything else says where it looked" {
+    provide { Bench, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/me")])?), Exec.World(World {}) } {
+        assert fleet(["--version"])?.out == "fleet $VERSION\n"
+        assert fleet(["--help"])?.code == 0
+        for shell in ["bash", "zsh", "fish"] { assert fleet(["completions", shell.clone()])?.out.contains("tunnel") }
+        let got = fleet(["list"])?
+        assert got.code == 2
+        assert got.err.contains("/home/me/.config/fleet/config.toml")
+    }
+}
+
+test "a full or closed stdout is an error" {
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.ProcSys, std.sys.FsSys, std.sys.Clock.Live, std.sys.Net.Live,
+        std.sys.Signals.Live, std.tasks.PoolTasks, std.os.Libc, std.sys.Env.Fixed(home_env([])?), Exec.World(World {}),
+    } {
+        three_hosts()?
+        provide { std.sys.Stdio.BrokenPipe } { assert fleet_main(["list"]) == 1 }
+        provide { std.sys.Stdio.Full } { assert fleet_main(["list", "--json"]) == 1 }
+    }
+}

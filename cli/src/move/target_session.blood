@@ -1,0 +1,39 @@
+/// The target: getting the checkout ready and starting the session.
+namespace fleet
+
+/// `$tmux`, `$session`, `$dir`, `$parent`, `$remote`, `$url`, `$head`, `$branch` and `$tracking`.
+/// Clones when the checkout is missing and otherwise only fast-forwards.
+const TARGET_PREP: str = r#"command -v git >/dev/null 2>&1 || exit 21; command -v "$tmux" >/dev/null 2>&1 || exit 22; "$tmux" has-session -t "=$session" 2>/dev/null && exit 23; if [ -e "$dir/.git" ]; then cd "$dir" || exit 24; [ -z "$(git status --porcelain)" ] || exit 25; git fetch --quiet "$remote" || exit 26; else mkdir -p "$parent" || exit 27; git clone --quiet -o "$remote" -- "$url" "$dir" || exit 28; cd "$dir" || exit 24; fi; git merge-base --is-ancestor "$head" "$tracking" || exit 31; if git rev-parse -q --verify "refs/heads/$branch" >/dev/null; then git merge-base --is-ancestor "refs/heads/$branch" "$tracking" || git merge-base --is-ancestor "$tracking" "refs/heads/$branch" || exit 30; git checkout --quiet "$branch" || exit 29; else git checkout --quiet -b "$branch" --track "$tracking" || exit 29; fi; git merge --ff-only --quiet "$tracking" || exit 30; git merge-base --is-ancestor "$head" HEAD || exit 31; echo ok"#
+
+pub fn target_prep_script(repo: SourceRepo, dir: str, tmux: str, session: str) -> str {
+    let vars = shell_vars([
+        ("tmux", tmux.clone()), ("session", session.clone()), ("dir", dir.clone()),
+        ("parent", (rsplit_once(dir, "/") ?? (".", "")).0), ("remote", repo.remote.clone()), ("url", repo.url.clone()),
+        ("head", repo.head.clone()), ("branch", repo.branch.clone()), ("tracking", "${repo.remote}/${repo.upstream}"),
+    ])
+    remote_script("fleet-target-prep", "$vars$TARGET_PREP")
+}
+
+priv fn target_prep_failure(code: u8) -> str {
+    match code {
+        21 => "git is not installed",
+        22 => "tmux is not installed",
+        23 => "a tmux session with that name already exists",
+        24 => "cannot enter the target checkout",
+        25 => "the target checkout has uncommitted changes",
+        26 => "git fetch failed in the target checkout",
+        27 => "cannot create the target directory",
+        28 => "git clone failed",
+        29 => "cannot check out the branch",
+        30 => "the target branch cannot fast-forward to the upstream (it has diverged)",
+        31 => "the target branch does not contain the commit the source is on",
+        _ => "preparing the target checkout failed",
+    }
+}
+
+const TARGET_START: str = r#""$tmux" new-session -d -s "$session" -c "$dir" "$command" || exit 40; sleep 2; "$tmux" has-session -t "=$session" 2>/dev/null || exit 41; echo ok"#
+
+pub fn start_script(tmux: str, session: str, dir: str, command: str) -> str {
+    let vars = shell_vars([("tmux", tmux.clone()), ("session", session.clone()), ("dir", dir.clone()), ("command", command.clone())])
+    remote_script("fleet-start", "$vars$TARGET_START")
+}

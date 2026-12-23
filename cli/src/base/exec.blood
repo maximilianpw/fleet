@@ -1,0 +1,201 @@
+/// External programs. Everything Fleet starts and waits for goes through `Exec`, so a test sees
+/// exact argv and no module needs its own process code.
+namespace fleet
+
+pub struct Call {
+    pub argv: Vec<str>
+    pub timeout: std.time.Duration = std.time.seconds(20)
+    pub grace: std.time.Duration = std.time.seconds(2)
+    /// Give the child its own process group and kill all of it on timeout. SSH queries leave this
+    /// off: the ControlPersist master they start must survive them.
+    pub group: bool = false
+    /// `KEY=VALUE` additions to the inherited environment.
+    pub env: Vec<str> = []
+}
+
+/// Exit status is data. The caller decides which codes are failures.
+@derive(Eq)
+pub struct Reply {
+    pub code: u8
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool = false
+}
+
+pub fn Reply.success(r: Reply) -> bool { r.code == 0 && !r.timed_out }
+
+pub shareable service Exec {
+    /// Runs to completion or the deadline. Output written before a timeout is kept.
+    fn run(call: Call) -> Reply fails { std.sys.IoError };
+    /// Streams the output of `from` into `to`. Fails only when one of them cannot start.
+    fn relay(from: Vec<str>, to: Vec<str>, limit: std.time.Duration) -> Relayed fails { std.sys.IoError };
+}
+
+/// One side of a relay. `code` is `.None` when Fleet stopped it because the other side failed,
+/// so its own exit says nothing.
+@derive(Eq)
+pub struct RelaySide { pub code: Option<u8>, pub stderr: str }
+
+@derive(Eq)
+pub struct Relayed { pub from: RelaySide, pub to: RelaySide, pub timed_out: bool = false }
+
+const TIMED_OUT: u8 = 124
+const SIGKILL: i32 = 9
+const POLL_NS: u64 = 10_000_000
+
+pub layer Exec.Live: Exec needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    fn run(call: Call) -> Reply fails { std.sys.IoError } {
+        let child = std.sys.spawn_io(command_of(call.argv, call.env), std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: call.group, reset_sigpipe: true,
+        })?
+        let out = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            let deadline = std.sys.Clock.now() + call.timeout.ns.to_u64()
+            let exit = drain_until(mut child, deadline, mut out, mut err)?
+            if exit is .None {
+                signal_child(child.pid(), call.group, std.os.SIGTERM)
+                let _ = drain_until(mut child, std.sys.Clock.now() + call.grace.ns.to_u64(), mut out, mut err)?
+            }
+            exit
+        }
+        match ended {
+            .Ok(.Some(exit)) => {
+                let _ = child.wait()?
+                Reply { code: exit_status(exit), stdout: lossy(out), stderr: lossy(err) }
+            },
+            .Ok(.None) => {
+                if call.group { signal_child(child.pid(), true, SIGKILL) }
+                child.abort()
+                Reply { code: TIMED_OUT, stdout: lossy(out), stderr: lossy(err), timed_out: true }
+            },
+            .Err(e) => {
+                child.abort()
+                fail e.clone()
+            },
+        }
+    }
+
+    fn relay(from: Vec<str>, to: Vec<str>, limit: std.time.Duration) -> Relayed fails { std.sys.IoError } {
+        let source = std.sys.spawn_io(command_of(from, []), std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+        })?
+        let sink = try {
+            std.sys.spawn_io(command_of(to, []), std.sys.SpawnOptions {
+                stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: true,
+            })?
+        } catch { e => { source.abort(); fail e } }
+        let moved = try shuttle(mut source, mut sink, std.sys.Clock.now() + limit.ns.to_u64())
+        source.abort()
+        sink.abort()
+        moved?
+    }
+}
+
+/// Moves bytes until both sides have exited. When one fails the other is not waited for, so a
+/// dead writer cannot leave the reader stuck on a full pipe until the deadline.
+priv fn shuttle(mut source: std.sys.IoChild, mut sink: std.sys.IoChild, deadline: u64) -> Relayed needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    let from_err = std.bytes.Bytes.new()
+    let to_err = std.bytes.Bytes.new()
+    let reading = true
+    let writing = true
+    let from_err_open = true
+    let to_err_open = true
+    let timed_out = false
+    let from_exit: Option<u8> = .None
+    let to_exit: Option<u8> = .None
+    loop {
+        if from_exit.is_none() && source.try_wait()? is .Some(exit) { from_exit = .Some(exit_status(exit)) }
+        if to_exit.is_none() && sink.try_wait()? is .Some(exit) { to_exit = .Some(exit_status(exit)) }
+        if from_err_open { from_err_open = pump(mut source, mut from_err, false, 0)? }
+        if to_err_open { to_err_open = pump(mut sink, mut to_err, false, 0)? }
+        if to_exit.is_some() && (to_exit != Option.Some(0) || from_exit.is_some()) { break }
+        if from_exit.is_some() && from_exit != Option.Some(0) { break }
+        if std.sys.Clock.now() >= deadline { timed_out = true; break }
+
+        if reading && pending.is_empty() {
+            let n = try { source.read_stdout_within(mut pending, POLL_NS)? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 1,
+                _ => ?,
+            }
+            reading = n > 0
+        }
+        if writing && !pending.is_empty() {
+            let sent = try { sink.write_some(pending.view_of())? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(2)); 0 },
+                std.sys.IoError { kind: .BrokenPipe, .. } => { writing = false; 0 },
+                _ => ?,
+            }
+            pending.consume(sent)
+        }
+        if writing && !reading && pending.is_empty() {
+            sink.close_stdin()
+            writing = false
+        }
+        if !writing || !reading { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    Relayed {
+        from: RelaySide { code: from_exit, stderr: lossy(from_err) }
+        to: RelaySide { code: to_exit, stderr: lossy(to_err) }
+        timed_out
+    }
+}
+
+pub fn command_of(argv: Vec<str>, env: Vec<str>) -> std.sys.Command needs { std.sys.ProcSys } {
+    let command = std.sys.argv_command(argv)
+    if !env.is_empty() {
+        let names: Vec<str> = [env_name(e) for e in env]
+        let all = std.sys.inherited_env()
+        all.retain { e => !names.contains(env_name(e)) }
+        all.append_cloned(env)
+        command.env = .Some(all)
+    }
+    command
+}
+
+priv fn env_name(entry: str) -> str { (split_once(entry, "=") ?? (entry.clone(), "")).0 }
+
+pub fn signal_child(pid: u32, group: bool, signal: i32) needs { std.sys.ProcSys } {
+    if pid == 0 || pid > 2_147_483_647 { return }
+    let target = pid.to_i32()
+    let _ = std.sys.ProcSys.kill(if group { -target } else { target }, signal)
+}
+
+pub fn exit_status(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code(code) => code,
+        .Signal(number) => if number < 128 { 128 + number } else { 255 },
+        .Unknown => 1,
+    }
+}
+
+priv fn lossy(bytes: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(bytes.view_of()) }
+
+/// Reads both streams until the child exits or `deadline` passes. What the child wrote before
+/// exiting is read in full; a descendant that still holds a stream open is not waited for.
+priv fn drain_until(mut child: std.sys.IoChild, deadline: u64, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) -> Option<std.sys.Exit>
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let out_open = true
+    let err_open = true
+    loop {
+        let exit = child.try_wait()?
+        let wait: u64 = if exit.is_some() { 0 } else { POLL_NS }
+        if out_open { out_open = pump(mut child, mut out, true, wait)? }
+        if err_open { err_open = pump(mut child, mut err, false, if out_open { 0 } else { wait })? }
+        if exit.is_some() { return exit }
+        if std.sys.Clock.now() >= deadline { return .None }
+        if !out_open && !err_open { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+}
+
+priv fn pump(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, stdout: bool, wait: u64) -> bool fails { std.sys.IoError } {
+    let patience = wait
+    loop {
+        let n = try {
+            if stdout { child.read_stdout_within(mut into, patience)? } else { child.read_stderr_within(mut into, patience)? }
+        } catch { std.sys.IoError { kind: .TimedOut, .. } => return true, _ => ? }
+        if n == 0 { return false }
+        patience = 0
+    }
+}

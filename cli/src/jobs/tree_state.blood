@@ -1,0 +1,70 @@
+/// What the checkout looked like when a job ran, so its result can be called stale after an edit.
+namespace fleet
+
+/// Either `revision`, `changed` and `fingerprint` for Git, or `jj_commit` for Jujutsu, in JSON as
+/// here. `fingerprint` covers the state of every changed path and is compared, never decoded.
+@derive(Eq, std.Json)
+pub struct TreeState {
+    @std.Json(omit_empty: true)
+    pub revision: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub changed: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub fingerprint: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub jj_commit: Option<str> = .None
+}
+
+priv fn query(move argv: Vec<str>) -> Option<str> needs { Exec } {
+    let reply = (try Exec.run(Call {
+        argv, timeout: std.time.seconds(3), grace: std.time.millis(100), group: true,
+        env: ["GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0"],
+    })).ok() ?? return .None
+    // A name that is not UTF-8 was replaced on the way here, so nothing can be said about it.
+    if !reply.success() || reply.stdout.contains("\u{FFFD}") { .None } else { .Some(reply.stdout.clone()) }
+}
+
+priv fn present(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+/// `.None` when `cwd` is in no checkout, or when the state could not be read in full.
+pub fn current_tree(cwd: str) -> Option<TreeState> needs { Exec, std.sys.Fs } {
+    let root = cwd.clone()
+    loop {
+        let git = present(std.path.join(root, ".git"))
+        let jj = present(std.path.join(root, ".jj"))
+        if git && git_checkout(root) is .Some(found) { return .Some(found) }
+        if jj { return jj_checkout() }
+        if git || root == "/" { return .None }
+        root = std.path.parent(root) ?? return .None
+    }
+}
+
+/// JJ's saved commit can lag behind edits. Asking for a fresh one would snapshot the workspace,
+/// so this alone never proves that nothing changed.
+priv fn jj_checkout() -> Option<TreeState> needs { Exec } {
+    let id = (query(["jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph", "-T", "commit_id"]) ?? return .None).trim()
+    if id.is_empty() || id.find_byte_from(0, { b => !std.text.is_ascii_hexdigit(b) }).is_some() { return .None }
+    .Some(TreeState { jj_commit: .Some(id) })
+}
+
+priv fn git_checkout(root: str) -> Option<TreeState> needs { Exec, std.sys.Fs } {
+    let top = query(["git", "rev-parse", "--show-toplevel"]) ?? return .None
+    if (std.text.strip_suffix(top, "\n") ?? top) != root { return .None }
+    let revision = (query(["git", "rev-parse", "--verify", "HEAD"]) ?? return .None).trim()
+    let status = query(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"]) ?? return .None
+    let seen = status.clone()
+    let changed: u64 = 0
+    for row in status.split("\0") {
+        if row.is_empty() { continue }
+        if row.len() < 4 { return .None }
+        let path = std.path.join(root, row[3..].clone())
+        let state = try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => { changed += 1; continue },
+            _ => return .None,
+        }
+        seen.push("${state.inode} ${state.len} ${state.modified.ns} ${state.changed.ns}\n")
+        changed += 1
+    }
+    let digest = std.text.to_hex(std.crypto.sha256(seen).to_vec())
+    .Some(TreeState { revision: .Some(revision), changed: .Some(changed), fingerprint: .Some(digest) })
+}

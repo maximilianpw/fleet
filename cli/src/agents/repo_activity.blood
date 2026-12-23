@@ -1,0 +1,30 @@
+/// The little that `fleet repos inspect` may know about agents.
+namespace fleet
+
+/// The only hook fields a repository inspection may read.
+@derive(Eq, std.Json)
+pub struct RepoActivity { pub cwd: str, pub agent: str, pub state: AgentState, pub updated_at: u64 }
+
+/// Reads without the lock and prunes nothing, because an inspection must not change the host.
+/// `.None` when anything is unreadable: a partial answer would look like "no agent here".
+pub fn repo_activity() -> Option<Vec<RepoActivity>> needs { std.sys.Env, std.sys.Fs } {
+    let dir = (try agent_state_dir()).ok() ?? return .None
+    repo_activity_in(dir)
+}
+
+pub fn repo_activity_in(dir: str) -> Option<Vec<RepoActivity>> needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? return .None
+    if entries.len() > 128 { return .None }
+    let out: Vec<RepoActivity> = []
+    for entry in entries {
+        if !is_record_name(entry.name) { continue }
+        let path = std.path.join(dir, entry.name)
+        let st = (try std.sys.Fs.stat(path)).ok() ?? return .None
+        if !(st.kind is .File) || st.len > 65536 { return .None }
+        let record = read_record_at(path) ?? return .None
+        let .Some(cwd) = record.cwd else { continue }
+        if cwd.len() > 4096 || record.agent.len() > 64 { return .None }
+        out.push(RepoActivity { cwd: cwd.clone(), agent: record.agent.clone(), state: record.state, updated_at: record.updated_at })
+    }
+    .Some(out)
+}

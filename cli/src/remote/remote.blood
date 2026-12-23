@@ -1,0 +1,101 @@
+/// Bounded scripts on Fleet hosts, for the commands that query rather than attach.
+namespace fleet
+
+@derive(Eq)
+pub enum Endpoint { Local, Ssh { target: str } }
+
+pub fn Endpoint.of(r: Resolved) -> Endpoint {
+    if r.is_local { .Local } else { .Ssh(r.host.ssh_target.clone()) }
+}
+
+/// Runs scripts, reusing one SSH connection per host.
+pub struct Remote {
+    priv control_dir: Option<str>
+}
+
+pub fn Remote.open() -> Remote needs { std.sys.Env, std.sys.Fs } {
+    Remote { control_dir: prepare_control_dir() }
+}
+
+priv fn prepare_control_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dir = if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(run) {
+        std.path.join(run, "fleet/ssh")
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        std.path.join(home, ".cache/fleet/ssh")
+    } else {
+        return .None
+    }
+    // macOS limits socket paths to 104 bytes with the NUL. OpenSSH binds
+    // `<dir>/<40 characters>.<16 random characters>` before it renames the socket.
+    if dir.len() + 1 + 40 + 17 >= 104 { return .None }
+    try { make_private_dir(dir)?; .Some(dir) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Runs `script` and always answers: a program that will not start is a reply with code 127.
+pub fn Remote.run(r: Remote, at: Endpoint, script: str) -> Reply needs { Exec } {
+    r.run_within(at, script, std.time.seconds(20))
+}
+
+pub fn Remote.run_within(r: Remote, at: Endpoint, script: str, timeout: std.time.Duration) -> Reply needs { Exec } {
+    let argv = r.argv(at, script, false)
+    try { Exec.run(Call { argv: argv.clone(), timeout, group: at is .Local })? } catch {
+        e => Reply { code: 127, stdout: "", stderr: "failed to run ${argv[0]}: ${e.kind.message()}" },
+    }
+}
+
+pub fn Remote.relay(r: Remote, from: Endpoint, read: str, to: Endpoint, write: str, limit: std.time.Duration) needs { Exec } fails { Error } {
+    let moved = try { Exec.relay(r.argv(from, read, false), r.argv(to, write, true), limit)? } catch {
+        e => fail .Failed("fleet: transfer failed: ${e.kind.message()}"),
+    }
+    if moved.timed_out { fail .Failed("fleet: transfer failed: timed out") }
+    let problems: Vec<str> = []
+    relay_problem("reading the source failed", moved.from, mut problems)
+    relay_problem("writing the destination failed", moved.to, mut problems)
+    if !problems.is_empty() { fail .Failed("fleet: transfer failed: ${std.text.join(problems, "; ")}") }
+}
+
+priv fn relay_problem(what: str, side: RelaySide, mut out: Vec<str>) {
+    let .Some(code) = side.code else { return }
+    if code == 0 { return }
+    let detail = printable_lines(side.stderr.trim())
+    out.push(if detail.is_empty() { what.clone() } else { "$what: $detail" })
+}
+
+pub fn Remote.argv(r: Remote, at: Endpoint, script: str, keep_stdin: bool) -> Vec<str> {
+    match at {
+        .Local => ["sh", "-c", script.clone()],
+        .Ssh(target) => query_argv(target, wrap_script(script), r.control_dir, keep_stdin),
+    }
+}
+
+/// The first query to a host leaves a master behind that later queries reuse for a minute.
+pub fn query_argv(target: str, command: str, control_dir: Option<str>, keep_stdin: bool) -> Vec<str> {
+    let argv: Vec<str> = ["ssh"]
+    if !keep_stdin { argv.push("-n") }
+    let options: Vec<str> = ["BatchMode=yes", "ConnectTimeout=8", "ForwardAgent=no"]
+    if control_dir is .Some(dir) {
+        options.append_cloned(["ControlMaster=auto", "ControlPath=$dir/%C", "ControlPersist=60"])
+    } else {
+        options.append_cloned(["ControlMaster=no", "ControlPath=none"])
+    }
+    for option in options {
+        argv.push("-o")
+        argv.push(option.clone())
+    }
+    argv.push(target.clone())
+    argv.push(command.clone())
+    argv
+}
+
+@derive(Copy, Eq)
+pub enum SshFailure { Auth, Unreachable }
+
+/// OpenSSH exits 255 for every failure of its own, so only its words tell a refused key from a dead host.
+pub fn ssh_failure(stderr: str) -> SshFailure {
+    for sign in ["Permission denied", "publickey", "Too many authentication", "Host key verification failed", "No more authentication methods"] {
+        if stderr.contains(sign) { return .Auth }
+    }
+    .Unreachable
+}
+
+pub const FAN_OUT: u64 = 32

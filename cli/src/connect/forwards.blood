@@ -1,0 +1,109 @@
+/// SSH local forwards that are running, found by reading `ps`.
+namespace fleet
+
+@derive(Eq, std.Json)
+pub struct ForwardRow { pub pid: u32, pub local_port: u16, pub spec: str }
+
+pub struct Process { pub pid: u32, pub argv: Vec<str> }
+
+pub fn parse_processes(text: str) -> Vec<Process> {
+    let out: Vec<Process> = []
+    for line in text.lines() {
+        let fields = words(line)
+        if fields.len() < 2 { continue }
+        let pid = parse_u32(fields[0]) ?? continue
+        out.push(Process { pid, argv: fields.slice(1, fields.len()) })
+    }
+    out
+}
+
+pub fn parse_u32(text: str) -> Option<u32> {
+    let n = parse_decimal(text) ?? return .None
+    if n > 4_294_967_295 { .None } else { .Some(n.to_u32()) }
+}
+
+pub fn list_processes() -> Vec<Process> needs { Exec } fails { Error } {
+    let bsd = try ps(["axww", "-o", "pid=,command="])
+    match bsd {
+        .Ok(text) => parse_processes(text),
+        .Err(e) => parse_processes((try ps(["-eww", "-o", "pid=,args="])).ok() ?? fail e.clone()),
+    }
+}
+
+priv fn ps(args: Vec<str>) -> str needs { Exec } fails { Error } {
+    let argv: Vec<str> = ["ps"]
+    argv.append_cloned(args)
+    let reply = run_tool(argv, "list SSH forwards")?
+    if !reply.success() { fail .Failed("fleet: failed to run `ps`: ps exited unsuccessfully") }
+    reply.stdout
+}
+
+pub fn run_tool(argv: Vec<str>, purpose: str) -> Reply needs { Exec } fails { Error } {
+    let name = argv[0].clone()
+    try { Exec.run(Call { argv: argv.clone() })? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail missing_command(name, purpose),
+        e => fail .Failed("fleet: failed to run `$name`: ${e.kind.message()}"),
+    }
+}
+
+/// `[bind:]port:host:hostport`, where an all-digit first field is the port itself.
+pub fn forward_local_port(spec: str) -> Option<u16> {
+    let (first, rest) = split_once(spec, ":") ?? return .None
+    let token = if is_decimal(first) { first } else { (split_once(rest, ":") ?? (rest.clone(), "")).0 }
+    let port = parse_decimal(token) ?? return .None
+    if port > 65535 { .None } else { .Some(port.to_u16()) }
+}
+
+pub fn forward_rows(processes: Vec<Process>) -> Vec<ForwardRow> {
+    let rows: Vec<ForwardRow> = []
+    for p in processes {
+        if p.argv[0] != "ssh" && !p.argv[0].ends_with("/ssh") { continue }
+        let i: u64 = 1
+        while i < p.argv.len() {
+            let arg: view str = p.argv[i]
+            i += 1
+            let spec: str = if arg == "-L" {
+                i += 1
+                p.argv.get_cloned(i - 1) ?? break
+            } else {
+                std.text.strip_prefix(arg, "-L") ?? continue
+            }
+            if forward_local_port(spec) is .Some(local_port) { rows.push(ForwardRow { pid: p.pid, local_port, spec }) }
+        }
+    }
+    rows
+}
+
+pub fn render_forwards(rows: Vec<ForwardRow>, port: Option<Port>) -> str {
+    let out = match port {
+        .Some(p) => "Active SSH local forwards for port $p:\n",
+        .None => "Active SSH local forwards:\n",
+    }
+    out.push("${pad("PID", 8)} ${pad("LOCAL_PORT", 10)} ${pad("FORWARD", 36)} DELETE_COMMAND\n")
+    let shown = rows_on(rows, port)
+    for row in shown {
+        out.push("${pad("${row.pid}", 8)} ${pad("${row.local_port}", 10)} ${pad(row.spec, 36)} fleet forward delete ${row.pid}\n")
+    }
+    if shown.is_empty() {
+        out.push(match port {
+            .Some(p) => "No active SSH local forwards found for local port $p.\n",
+            .None => "No active SSH local forwards found.\n",
+        })
+    }
+    out
+}
+
+pub fn rows_on(rows: Vec<ForwardRow>, port: Option<Port>) -> Vec<ForwardRow> {
+    match port {
+        .Some(p) => rows.filter { r => r.local_port == p.number() },
+        .None => rows.clone(),
+    }
+}
+
+pub fn ensure_ports_free(ports: Vec<Port>, processes: Vec<Process>) fails { Error } {
+    let rows = forward_rows(processes)
+    for port in ports {
+        if rows_on(rows, .Some(port)).is_empty() { continue }
+        fail .Failed("fleet: local port $port already has an active SSH forward.\nfleet: stop the existing forward before opening another one:\n${render_forwards(rows, .Some(port)).trim_end()}")
+    }
+}

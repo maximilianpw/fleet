@@ -1,0 +1,235 @@
+/// A machine that exists only in memory. Every program Fleet would start is answered from here,
+/// and every argv is kept, so a test can say what must not have been run.
+namespace fleet
+
+struct World {
+    calls: Vec<Vec<str>> = []
+    /// Answers, newest first. See `on`.
+    rules: Vec<Rule> = []
+    /// What every relay reports.
+    relayed: Relayed = Relayed { from: RelaySide { code: .Some(0), stderr: "" }, to: RelaySide { code: .Some(0), stderr: "" } }
+    disabled: Set<str> = Set.new()
+    loaded: Set<str> = Set.new()
+    running: Map<str, u32> = Map.new()
+    /// launchctl verbs that fail.
+    broken: Set<str> = Set.new()
+    /// Listening PIDs by port, as lsof reports them.
+    listeners: Map<str, Vec<u32>> = Map.new()
+    /// `PPID COMMAND` by PID, as ps reports them.
+    processes: Map<str, str> = Map.new()
+}
+
+struct Rule { needs: Vec<str>, reply: Reply, times: Option<u64> = .None }
+
+fn said(code: u8, stdout: str, stderr: str) -> Reply { Reply { code, stdout: stdout.clone(), stderr: stderr.clone() } }
+
+/// Answers every command that contains all of `needs`. A later rule wins over an earlier one.
+fn World.on(mut w: World, needs: Vec<str>, reply: Reply) { w.rules.push(Rule { needs: needs.clone(), reply: reply.clone() }) }
+
+/// The same for one command only, so the rule before it answers the next.
+fn World.once(mut w: World, needs: Vec<str>, reply: Reply) { w.rules.push(Rule { needs: needs.clone(), reply: reply.clone(), times: .Some(1) }) }
+
+fn tunnel_label(port: u16) -> str { "org.nix-community.home.fleet-tunnel-$port" }
+
+/// A supervised job that runs as `pid` and holds its port through its `ssh` child.
+fn World.start_tunnel(mut w: World, port: u16, pid: u32) {
+    w.loaded.insert(tunnel_label(port))
+    w.running.insert(tunnel_label(port), pid)
+    w.listeners.insert("$port", [pid + 1])
+    w.processes.insert("${pid + 1}", "$pid /nix/store/fixture/bin/ssh")
+}
+
+fn World.answer(mut w: World, call: Call) -> Reply fails { std.sys.IoError } {
+    let argv = call.argv
+    w.calls.push(argv.clone())
+    let line = std.text.join(argv, " ")
+    for back in 1..=w.rules.len() {
+        let i = w.rules.len() - back
+        let missing = w.rules[i].needs.find_index({ n => !line.contains(n) })
+        if missing.is_some() || w.rules[i].times == Option.Some(0) { continue }
+        if w.rules[i].times is .Some(n) { w.rules[i].times = .Some(n - 1) }
+        return w.rules[i].reply.clone()
+    }
+    match argv[0] {
+        "launchctl" => w.launchctl(argv),
+        "lsof" => {
+            let port = (split_once(argv[3], ":") ?? ("", "")).1
+            let pids = w.listeners.get_cloned(port) ?? return said(1, "", "")
+            said(0, std.text.join(["$p\n" for p in pids], ""), "")
+        },
+        "ps" => {
+            let row = w.processes.get_cloned(argv[2]) ?? return said(1, "", "")
+            said(0, "$row\n", "")
+        },
+        name => fail std.sys.io(.NotFound, name),
+    }
+}
+
+fn World.launchctl(mut w: World, argv: Vec<str>) -> Reply {
+    let verb = argv[1].clone()
+    if w.broken.contains(verb) { return said(1, "", "$verb failed") }
+    let target = argv[argv.len() - 1].clone()
+    let label = std.text.strip_suffix(file_name(target), ".plist") ?? file_name(target)
+    match verb {
+        "print-disabled" => said(0, "disabled services = {\n${std.text.join(["\t\"$l\" => true\n" for l in w.disabled.items()], "")}}\n", ""),
+        "print" => {
+            if w.running.get_cloned(label) is .Some(pid) { return said(0, "state = running\npid = $pid\n", "") }
+            if w.loaded.contains(label) { said(0, "state = not running\n", "") } else { said(1, "", "Could not find service $target") }
+        },
+        "disable" => { w.disabled.insert(label); said(0, "", "") },
+        "enable" => { w.disabled.remove(label); said(0, "", "") },
+        "bootout" => { w.running.remove(label); w.loaded.remove(label); said(0, "", "") },
+        "bootstrap" => {
+            w.loaded.insert(label.clone())
+            if !w.disabled.contains(label) { w.running.insert(label, 42) }
+            said(0, "", "")
+        },
+        "kickstart" => {
+            if w.disabled.contains(label) { return said(1, "", "service disabled") }
+            w.running.insert(label, 42)
+            said(0, "", "")
+        },
+        _ => said(90, "", "unknown command $verb"),
+    }
+}
+
+shareable service Seen {
+    fn calls() -> Vec<str>;
+    fn world() -> World;
+}
+
+/// Replaces the world and forgets what it saw, for tests that go through a table.
+shareable service Script { fn become(w: World); }
+
+layer Exec.World(move world: World): Exec, Seen, Script {
+    let state: Shared<Mutex<World>> = Shared.new_mutex(move world)
+    fn run(call: Call) -> Reply fails { std.sys.IoError } { Shared.with_mutex(state) { mut w => w.answer(call)? } }
+    fn relay(from: Vec<str>, to: Vec<str>, _limit: std.time.Duration) -> Relayed fails { std.sys.IoError } {
+        Shared.with_mutex(state) { mut w =>
+            w.calls.push(from.clone())
+            w.calls.push(to.clone())
+            w.relayed.clone()
+        }
+    }
+    fn calls() -> Vec<str> { Shared.with_mutex(state) { w => [std.text.join(c, " ") for c in w.calls] } }
+    fn become(w: World) { Shared.with_mutex(state) { mut old => old = w.clone() } }
+    fn world() -> World { Shared.with_mutex(state) { w => w.clone() } }
+}
+
+/// How many recorded commands contain `text`.
+fn count_calls(text: str) -> u64 needs { Seen } {
+    let n: u64 = 0
+    for line in Seen.calls() { if line.contains(text) { n += 1 } }
+    n
+}
+
+fn message_of<T>(r: Result<T, Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => "${e.exit_code()} ${e.message()}" } }
+
+struct Said { code: u8, out: str, err: str }
+
+/// The whole program with this argv, short of replacing the process.
+fn fleet(args: Vec<str>) -> Said
+    needs { Exec, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Net, std.sys.Signals, std.tasks.Tasks, std.os.Libc }
+    fails { std.Malformed } {
+    let out = std.sys.Stdio.CaptureControl.stdout_text()?.len()
+    let err = std.sys.Stdio.CaptureControl.stderr_text()?.len()
+    let code = fleet_main(args)
+    let all_out = std.sys.Stdio.CaptureControl.stdout_text()?
+    let all_err = std.sys.Stdio.CaptureControl.stderr_text()?
+    Said { code, out: all_out[out..].clone(), err: all_err[err..].clone() }
+}
+
+bundle Bench = {
+    std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.ProcSys, std.sys.FsSys, std.sys.Clock.Live,
+    std.sys.Net.Live, std.sys.Signals.Live, std.tasks.PoolTasks, std.os.Libc,
+}
+
+/// HOME is `/home/me`, and `FLEET_CONFIG` names a file `three_hosts` writes.
+fn home_env(more: Vec<(str, str)>) -> std.sys.EnvMap fails { std.Malformed } {
+    let all: Vec<(str, str)> = [("HOME", "/home/me"), ("PATH", "/bin"), ("FLEET_CONFIG", "/fleet.toml")]
+    all.append_cloned(more)
+    std.sys.EnvMap.from(all)?
+}
+
+const THREE_HOSTS: str = """
+    schema_version = 1
+    current_host = "laptop"
+
+    [hosts.laptop]
+    ssh_target = "laptop"
+    aliases = []
+    os = "darwin"
+    role = "interface"
+    user = "developer"
+    client_enrolled = true
+    gui = true
+    long_running_agents = false
+
+    [hosts.workbox]
+    ssh_target = "workbox"
+    aliases = ["dev"]
+    os = "linux"
+    role = "compute"
+    user = "developer"
+    client_enrolled = true
+    gui = false
+    long_running_agents = true
+
+    [hosts.studio]
+    ssh_target = "studio"
+    tailscale_name = "old-studio"
+    aliases = []
+    os = "darwin"
+    role = "compute"
+    user = "developer"
+    client_enrolled = true
+    gui = true
+    long_running_agents = true
+    """
+
+fn three_hosts() needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("/fleet.toml", THREE_HOSTS)? }
+
+const TAILNET: str = r#"{
+  "Self": {"HostName": "laptop", "Online": true},
+  "Peer": {
+    "a": {"HostName": "workbox", "DNSName": "workbox.example.ts.net.", "Online": true, "Active": true, "CurAddr": "192.0.2.10:41641"},
+    "b": {"HostName": "old-studio", "DNSName": "old-studio.example.ts.net.", "Online": false, "LastSeen": "2026-10-01T08:30:00Z"}
+  }
+}"#
+
+const WAITING_AGENT: str = r#"[{"version":1,"key":"pane-4","agent":"claude","state":"needs-input","task":"fix the build","request":"permission: Bash","session_id":"abc","transcript":"/home/dev/.claude/projects/-home-dev-src-app/abc.jsonl","cwd":"/home/dev/src/app","tmux_session":"agents","tmux_pane":"%4","tmux_server":101,"updated_at":1}]"#
+
+fn probe_of(agents: str) -> Reply { said(0, "@fleet\nfleet $VERSION\n@tmux\nok\nmain|1|2\nagents|0|1\n@agents\n$agents\n@end\n", "") }
+
+fn tailnet_world() -> World {
+    let w = World {}
+    w.on(["tailscale"], said(0, TAILNET, ""))
+    w
+}
+
+/// The same on a real disk, for what sets permissions or takes locks.
+bundle DiskBench = {
+    std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.ProcSys, std.sys.FsSys, std.sys.Clock.Live,
+    std.sys.Net.Live, std.sys.Signals.Live, std.tasks.PoolTasks, std.os.Libc,
+}
+bundle RealBench = {
+    std.sys.SystemFs, std.sys.Stdio.Capture, Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.FsSys, std.sys.Clock.Live,
+    std.sys.Net.Live, std.sys.Signals.Live, std.tasks.PoolTasks, std.os.Libc,
+}
+
+/// Three hosts, with everything a Home Manager configuration sets for workbox.
+fn full_toml() -> str {
+    let hosts = THREE_HOSTS
+        .replace("[hosts.laptop]\nssh_target = \"laptop\"\naliases = []", "[hosts.laptop]\nssh_target = \"laptop\"\naliases = [\"portable\"]")
+        .replace("ssh_target = \"workbox\"", "ssh_target = \"workbox\"\ndisplay_target = \"workbox.example.test\"\ntmux_target = \"tm-workbox\"\nforward_target = \"fleet-forward-workbox\"\ntmux_command = \"/run/current-system/sw/bin/tmux\"\nt3code_port = 51001")
+    "$hosts\n[hosts.workbox.alias_targets.dev]\nssh_target = \"dev\"\ntmux_target = \"tm-dev\"\nforward_target = \"fleet-forward-dev\"\n\n[tunnels]\nsupervisor = \"launchd\"\n\n[[tunnels.mappings]]\nlocal_port = 5173\nhost = \"workbox\"\nremote_port = 5173\nremote_host = \"localhost\"\nlabel = \"${tunnel_label(5173)}\"\n"
+}
+
+/// The value at `hosts.0.name` as JSON, or an empty text.
+fn at(json: str, path: str) -> str {
+    let v = (try std.json.Value.parse(json)).ok() ?? return ""
+    for part in path.split(".") {
+        v = (if parse_decimal(part) is .Some(i) { try v.at(i) } else { try v.get(part) }).ok() ?? return ""
+    }
+    v.encode()
+}

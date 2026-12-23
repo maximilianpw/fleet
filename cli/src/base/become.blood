@@ -1,0 +1,37 @@
+/// Replacing this process with `ssh`, `tmux` or `scp`, for commands that only hand over the terminal.
+namespace fleet
+
+@derive(Eq)
+pub struct Planned {
+    pub argv: Vec<str>
+    pub purpose: str
+}
+
+/// Replaces this process, so signals, the terminal and the exit status belong to the program.
+/// Returns only when that failed.
+pub fn replace_with(planned: Planned) -> Error needs { std.sys.Env, std.sys.Fs, std.sys.ProcSys } {
+    let name = planned.argv[0].clone()
+    let path = std.sys.which(name, .BinaryOnly) ?? {
+        if name.contains("/") && is_file(name) {
+            return .Failed("fleet: failed to exec `$name`: Permission denied")
+        }
+        return missing_command(name, planned.purpose)
+    }
+    // A program inherits ignored signals, and one that never sees SIGPIPE writes to a closed pipe forever.
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, 0)
+    let env = std.sys.inherited_env()
+    let failed = try { let _ = std.sys.ProcSys.execve(path, planned.argv, env)?; std.os.Errno { code: 0 } } catch { e => e }
+    // execvp runs a script without a #! line through sh, and execve does not.
+    if failed.code == ENOEXEC {
+        let argv: Vec<str> = ["/bin/sh", path.clone()]
+        argv.append_cloned(planned.argv.slice(1, planned.argv.len()))
+        let _ = try std.sys.ProcSys.execve("/bin/sh", argv, env)
+    }
+    .Failed("fleet: failed to exec `$name`: ${failed.message()}")
+}
+
+pub fn missing_command(name: str, purpose: str) -> Error {
+    .Failed("fleet: missing command `$name` (required to $purpose)")
+}
+
+const ENOEXEC: i32 = 8

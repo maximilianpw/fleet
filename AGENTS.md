@@ -1,6 +1,6 @@
 # Fleet
 
-Monorepo for operational software: the Rust CLI with an optional Home Manager
+Monorepo for operational software: the Blood CLI with an optional Home Manager
 module, the CLIProxy management UI, and the CLIProxy quota service with its
 NixOS module. OpenSSH, tmux, and launchd stay the
 CLI backends. Personal inventory, trust, and machine configuration stay in the
@@ -17,7 +17,7 @@ parity with the Bash sources.
 ## Safety
 
 Use fictional hosts, temporary HOME/config/state, fake executables on a test
-PATH, or child processes this task created. Disposable Nix and Cargo checks
+PATH, or child processes this task created. Disposable Nix and Blood checks
 are in bounds.
 
 Production executable selection must not depend on fixture-only environment
@@ -31,18 +31,20 @@ Fleet's own licensing stays unset; there is no root LICENSE file.
 
 ## Commands
 
-From the repo root, inside `nix develop` (it provides Rust 1.95.0, a linker,
-fish, and bun). Done means exit 0.
+From the repo root, inside `nix develop` (it provides Blood, a linker, fish,
+git and bun). Done means exit 0.
 
 ```sh
-cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
-RUSTFLAGS="-D warnings" FLEET_REQUIRE_FISH=1 FLEET_REQUIRE_GIT=1 cargo test --locked --all-targets
+blood check
+blood build fleet.main -o result-fleet
+FLEET_BIN=$PWD/result-fleet blood test cli tunnel-runner
 ```
 
-That test line is what CI runs. Without `FLEET_REQUIRE_FISH`, the fish
-quoting tests skip when fish is missing, and without `FLEET_REQUIRE_GIT`, the
-tests that run real git skip when git is missing.
+The Nix package runs that test line too. Without `FLEET_BIN`, the tests in
+`cli/tests/program_tests.blood` pass without doing anything. Rebuild the
+program first, or they test the old one. The suite needs real git, fish, lsof
+and ps, and fails without them.
+Blood has no formatter yet. `blood lint` gives advice; it is not a gate.
 
 Nix, on Linux:
 
@@ -88,10 +90,11 @@ pins, runtime config, auth-directory handling, or database initialization. The
 module reuses existing runtime credentials; host adoption and activation remain
 in the consumer config. Never copy auth files or secret values into the store.
 
-`rustc --version` in `nix develop` must report 1.95.0. A newer ambient
-compiler is not the MSRV. `rust-version` in `cli/Cargo.toml` is `1.95`;
-`rust-toolchain.toml` pins `1.95.0` with rustfmt and clippy. The Nix package
-uses nixpkgs `rustPlatform` from rev `21a67dc470149f337cecafbe965d8d252a390518`.
+Blood is pre-alpha and changes between releases, so the compiler, `package.lock`
+and `nix/packages/fleet.nix` move together. To update: change the version and
+hashes in `nix/packages/blood.nix`, run `blood pkg update`, then set
+`outputHash` in `nix/packages/fleet.nix` to `lib.fakeHash` and rebuild to get
+the new value. Read `blood guide` rather than relying on memory of the language.
 
 `fleet --config PATH config validate` is the config bridge: exit 0 valid,
 exit 2 invalid, no SSH or supervisor spawn. Help, version, and completions
@@ -102,13 +105,20 @@ launchctl, and publishing are separate approvals.
 
 ## Layout
 
-- `Cargo.toml`, `Cargo.lock`: Cargo workspace; root Cargo commands cover `cli/`
-- `cli/src/` and `cli/tests/`: CLI, library, and integration tests
+- `workspace.blood`, `package.lock`: Blood workspace of `cli/` and `tunnel-runner/`
+- `cli/README.md`: the map of the CLI's code; keep it true when files move
+- `cli/src/`: one namespace, `fleet`, in a folder per topic, with tests beside the code. File
+  names are unique, because folders do not change what code is called. `main.blood` is the only
+  place that turns an `Error` into a message and exit code
+- `cli/tests/`: tests of whole commands. `world_tests.blood` has the fake machine and shared
+  helpers; `program_tests.blood` drives the built program named by `FLEET_BIN`
+- `tunnel-runner/`: the `fleet-tunnel-runner` entry point; its logic is `cli/src/tunnels/runner.blood`
 - `cli/examples/config.toml`: manual file, `supervisor = "none"`
 - `skills/remote-development/SKILL.md`: agent skill installed by the Skills
   CLI; update it when a command's behavior or safety rules change
 - `apps/cliproxy-ui/`: React/Vite management UI, built to one HTML file
 - `services/cliproxy-quota/`: quota endpoint and `cliproxyapi-util`, run by Bun
+- `nix/packages/blood.nix`: the pinned compiler, from its release files
 - `nix/packages/fleet.nix`: both binaries, completions, wrapped PATH
 - `nix/packages/cliproxy-ui.nix`: `$out/share/cliproxy-ui/management.html`
 - `nix/packages/cliproxyapi.nix`: pinned customized backend, quota schema and API docs
@@ -118,8 +128,8 @@ launchctl, and publishing are separate approvals.
 - `nix/tests/cliproxy-quota.nix`: NixOS VM test for that module
 - `nix/tests/cliproxyapi.nix`: NixOS VM test for the backend with ClickHouse
 - `nix/modules/home-manager.nix`: `programs.fleet.enable`, `.package`, snake_case `.settings`
-- `.tangled/workflows/ci.yml`: Linux Cargo, UI verification and Nix package checks
-- `.github/workflows/check.yml`: macOS Cargo and Nix checks, Linux KVM tests
+- `.tangled/workflows/ci.yml`: Linux Blood check, UI verification and Nix package checks
+- `.github/workflows/check.yml`: macOS Nix checks, which run the CLI's tests,, Linux KVM tests
 
 Each package's Nix source is scoped to its own directory, so editing one
 package does not rebuild the others. The UI version string is

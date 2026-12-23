@@ -1,0 +1,277 @@
+/// The POSIX `sh` that inspects Git checkouts, sent to a host as text. No backslashes: the text
+/// also passes through a fish login shell.
+namespace fleet
+
+const REPO_COMMON: str = r##"# Used by both probes and the local-only repair. Keep scripts backslash-free
+# for fish login shells. Never pass through Git stderr or print raw URLs.
+exec 2>/dev/null
+export LC_ALL=C GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=''
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+command -v git >/dev/null || { echo no_git; exit 0; }
+git() { command git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }
+nl='
+'
+line() { printf '%s' "$1$nl"; }
+
+expand_root() {
+    root=$1
+    case $root in
+        '~/'*)
+            case $HOME in /*) ;; *) return 1 ;; esac
+            root=${HOME%/}/${root#??} ;;
+    esac
+    case $root in *"$nl"*) return 1 ;; esac
+}
+
+usable_root() {
+    part=$1
+    while [ -n "$part" ]; do
+        [ ! -L "$part" ] || return 1
+        part=${part%/*}
+    done
+    [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]
+}
+
+# Only conventional public identifiers. Reject userinfo (except SSH git@),
+# helpers, ports, query strings, escapes, ambiguous or multiple URLs.
+identity() {
+    case $1 in
+        *"$nl"*) return 1 ;;
+        https://*) address=${1#https://} ;;
+        ssh://git@*) address=${1#ssh://git@} ;;
+        ssh://*) address=${1#ssh://} ;;
+        git@*:*) address=${1#git@}; address=${address%%:*}/${address#*:} ;;
+        *) return 1 ;;
+    esac
+    line "$address" | awk -F / '
+        NF < 2 || $1 !~ /^[A-Za-z0-9][A-Za-z0-9.-]*$/ { exit 1 }
+        {
+            sub(/[.]git$/, "", $NF)
+            id = tolower($1)
+            for (i=2; i<=NF; i++) {
+                did = i == 2 && length($i) == 32 && $i ~ /^did:plc:[a-z2-7]+$/
+                if (!did && ($i !~ /^[a-zA-Z0-9_~.-]+$/ || $i == "." || $i == "..")) exit 1
+                id = id "/" $i
+            }
+            print id
+        }'
+}
+
+read_origin() {
+    origin=unsupported
+    # Preserve trailing newlines so an extra empty value cannot pass as one URL.
+    raw=$(git config --get-all remote.origin.url && echo done) || {
+        if [ "$?" = 1 ]; then origin=absent; fi
+        return
+    }
+    url=${raw%"$nl"done}
+    id=$(identity "$url") || return 0
+    effective=$(git remote get-url --all origin && echo done) || return 0
+    [ "$effective" = "$raw" ] || return 0
+    origin=$id
+}
+"##
+
+/// `worktree`: `git status` for `$mode`, without running a repository's own programs.
+const REPO_WORKTREE: str = r##"# Keep the raw status stream on the host. A clean filter can run an arbitrary
+# program; disabling it can also produce a false dirty result. Flag uncertainty.
+worktree() (
+    keys=$(git config --name-only --get-regexp '^filter[.].*[.](clean|process)$') || [ "$?" = 1 ] || exit 1
+    set --
+    set -f
+    IFS=$nl
+    for key in $keys; do
+        case $key in
+            *'='*) exit 1 ;;
+            filter.*.clean|filter.*.process) set -- "$@" -c "$key=" -c "${key%.*}.required=false" ;;
+            *) exit 1 ;;
+        esac
+    done
+    if [ -n "$keys" ]; then
+        { git ls-files | git check-attr --stdin filter || echo unknown; } | awk '!/: filter: (unspecified|unset)$/ { found=1 } END { if (found) print "filters" }'
+    fi
+    { git ls-files --stage || echo unknown; } | awk '/^160000 |^unknown$/ { print "submodules"; exit }'
+    set -- -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
+    if command -v timeout >/dev/null; then set -- timeout -k 1 5 git "$@"; else set -- git "$@"; fi
+    case $mode in
+        inspect|diff|files) set -- "$@" -c core.quotePath=true status --no-renames --untracked-files=all ;;
+        *) set -- "$@" status --untracked-files=normal ;;
+    esac
+    "$@" --porcelain=v2 --branch --ahead-behind --ignore-submodules=dirty
+)
+"##
+
+/// `$mode`, `$limit`, and the roots as arguments.
+const REPO_SCAN: str = r##"# Visit explicit checkouts first, then divide the remaining budget fairly.
+# Emit the path before Git runs so a deadline can identify the stalled row.
+inspect() {
+    if [ ! -L "$1/.git" ] && { [ -d "$1/.git" ] || [ -f "$1/.git" ]; }; then
+        line "path $1"
+        snapshot "$1" </dev/null
+    elif [ "$mode" != scan ]; then
+        line "path $1"
+        echo not_checkout
+    fi
+}
+
+verify_origin() (
+    # Don't inherit checkout/global rewrites, helpers, proxies, SSH commands,
+    # forwarded agents or an interactive prompt. No redirects or host enrollment.
+    cd / || exit 1
+    env -i PATH="$PATH" HOME=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https:ssh GIT_SSH_VARIANT=ssh GIT_SSH_COMMAND='ssh -F /dev/null -o BatchMode=yes -o ForwardAgent=no -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ConnectTimeout=8' git -c credential.helper= -c http.followRedirects=false ls-remote -- "$url" HEAD >/dev/null
+)
+
+snapshot() (
+    export GIT_CEILING_DIRECTORIES="${1%/*}" GIT_WORK_TREE="$1"
+    cd "$1" || { echo inaccessible; exit; }
+    git rev-parse --git-dir >/dev/null || { echo invalid_or_untrusted; exit; }
+    read_origin
+    verification=not_checked
+    if [ "$mode" = verify ]; then
+        case $origin in
+            absent|unsupported) verification=skipped ;;
+            *) if verify_origin; then verification=reachable; else verification=failed; fi ;;
+        esac
+    fi
+    cache=$(git rev-parse --verify --quiet '@{upstream}^{commit}') || cache=-
+    # An explicit exit marker distinguishes a failed Git from a clean tree.
+    { worktree; echo "exit $?"; } | awk -v origin="$origin" -v verify="$verification" -v cache="$cache" '
+        BEGIN { ref = ahead = behind = "-"; reason = "ok" }
+        /^submodules$/ { if (reason == "ok") reason = "submodules" }
+        /^filters$/ { reason = "filters" }
+        /^# branch.oid / { oid = $3 }
+        /^# branch.head / { branch = $3 }
+        /^# branch.upstream / { ref = $3 }
+        /^# branch.ab / { ahead = $3; behind = $4 }
+        /^[12u] / { dirty = 1 }
+        /^[?] / { untracked = 1 }
+        /^exit / {
+            if ($2 == 124 || $2 == 137) print "timeout"
+            else if ($2 == 129) print "unsupported_git"
+            else if ($2 != 0 || !length(oid) || !length(branch)) print "status_failed"
+            else print branch, oid, dirty+0, untracked+0, reason, ref, cache, ahead, behind, origin, verify
+        }'
+)
+
+echo fleet-repos
+for path do
+    expand_root "$path" || exit 1
+    if usable_root "$root"; then inspect "$root"; else line "unavailable $root"; fi
+done
+if [ "$mode" = scan ]; then
+    budget=$(((limit - $#) / $#))
+    for path do
+        expand_root "$path" || exit 1
+        usable_root "$root" || continue
+        { find "$root" -mindepth 1 -maxdepth 1 -type d ! -name .git ! -name "*$nl*" -print || line "unavailable $root"; } | {
+            count=0
+            while IFS= read -r dir; do
+                case $dir in 'unavailable '*) line "$dir"; break ;; esac
+                if [ "$count" -ge "$budget" ]; then line "truncated $root"; break; fi
+                count=$((count + 1))
+                inspect "$dir"
+            done
+        }
+    done
+fi
+echo end
+"##
+
+/// `$mode`, `$activity`, and `PATH ORIGIN HEAD` triples as arguments.
+const REPO_PROJECT: str = r##"# Second pass: only selected checkouts. Do not send file names until the
+# identity and HEAD still match. No patches, subjects, diff drivers or fetch.
+changes() {
+    { worktree; echo "exit $?"; } | awk -v mode="$mode" '
+        /^(filters|submodules)$/ { uncertain=1 }
+        /^[1u?] / {
+            if (uncertain) next
+            if ($1 == "?") { code="??"; untracked++; n=1 }
+            else if ($1 == "u") { code=$2; conflicts++; n=10 }
+            else {
+                code=$2; n=8
+                staged += substr(code,1,1) != "."
+                unstaged += substr(code,2,1) != "."
+            }
+            if (mode == "files") {
+                for (i=0; i<n; i++) sub(/^[^ ]* /, "")
+                bytes += length($0)
+                if (++count <= 128 && bytes <= 32768) print "file " code " " $0
+                else truncated=1
+            }
+            next
+        }
+        /^exit / {
+            if ($2 != 0 || uncertain) print "unknown"
+            else print "counts", staged+0, unstaged+0, conflicts+0, untracked+0, truncated+0
+        }'
+}
+
+history() {
+    for flag in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_START sequencer; do
+        marker=$(git rev-parse --git-path "$flag") || return 1
+        if [ -e "$marker" ]; then line "operation $flag"; fi
+    done
+    if git show-ref --verify --quiet refs/stash; then
+        { git reflog show --format=%H refs/stash && echo done; } | awk '/^done$/ { print "stashes", NR-1 }'
+    elif [ "$?" = 1 ]; then echo 'stashes 0'; fi
+    { git for-each-ref --count=65 --format='branch %(refname:strip=2) %(objectname) %(upstream) %(upstream:track,nobracket)' refs/heads && echo history; } | awk '
+        /^branch / { bytes += length($0); if (NR > 64 || bytes > 32768) { print "branches_truncated"; next } }
+        { print }'
+}
+
+project() (
+    export GIT_CEILING_DIRECTORIES="${1%/*}" GIT_WORK_TREE="$1"
+    usable_root "$1" && [ ! -L "$1/.git" ] && [ -e "$1/.git" ] && cd "$1" || exit 1
+    read_origin
+    [ "$origin" = "$2" ] || exit 1
+    head=$(git rev-parse --verify HEAD) || head=-
+    [ "$head" = "$3" ] || exit 1
+    changes
+    if [ "$mode" = inspect ]; then history; fi
+)
+
+echo fleet-project
+while [ "$#" -ge 3 ]; do
+    echo begin
+    project "$1" "$2" "$3" </dev/null || echo changed
+    echo end
+    shift 3
+done
+if [ "$mode" = inspect ] && [ "$activity" = remote ]; then
+    echo agents
+    fleet agents --local --repo-activity --json 2>/dev/null || echo null
+fi
+exit 0
+"##
+
+/// `PATH FROM TO apply|preview`.
+const REPO_FIX: str = r##"# Only invoked via Endpoint::Local. Never run this script in a host probe.
+fail() { echo "$1"; exit 1; }
+expand_root "$1" && usable_root "$root" && cd "$root" || fail checkout
+[ -d .git ] && [ ! -L .git ] && [ -f .git/config ] && [ ! -L .git/config ] && [ ! -e .git/worktrees ] && [ ! -e .git/commondir ] || fail checkout
+export GIT_CEILING_DIRECTORIES="${root%/*}"
+[ "$(git rev-parse --show-toplevel)" = "$root" ] || fail checkout
+before=$(identity "$2") && after=$(identity "$3") || fail unsafe
+[ "$2" != "$3" ] || fail unchanged
+
+# Cooperate with Git's config writers. Check the expected value under the
+# lock; --fixed-value alone would append when the old URL is absent.
+if [ "$4" = apply ]; then
+    [ ! -e .git/config.lock ] && [ ! -L .git/config.lock ] || fail locked
+    umask 077
+    (set -C; : >.git/config.lock) || fail locked
+    trap 'rm -f .git/config.lock' 0
+fi
+read_origin
+[ "$origin" = "$before" ] && [ "$url" = "$2" ] || fail mismatch
+[ "$(git config --file .git/config --get-all remote.origin.url)" = "$2" ] || fail mismatch
+git config --get-regexp '^(remote[.]origin[.]pushurl|url[.].*[.](insteadof|pushinsteadof))$' >/dev/null
+[ "$?" = 1 ] || fail ambiguous
+if [ "$4" = apply ]; then
+    cp -p .git/config .git/config.lock &&
+        git config --file .git/config.lock --fixed-value --replace-all remote.origin.url "$3" "$2" || fail write
+    trap - 0
+    mv .git/config.lock .git/config || { rm -f .git/config.lock; fail write; }
+fi
+line "$before $after"
+"##

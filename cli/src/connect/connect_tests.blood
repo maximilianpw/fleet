@@ -1,0 +1,137 @@
+/// What Fleet would start, without starting it.
+namespace fleet
+
+fn shown(r: Result<Planned, Error>) -> str {
+    match r { .Ok(p) => std.text.join(p.argv, "|"), .Err(e) => "${e.exit_code()} ${e.message()}" }
+}
+
+fn ssh_plan(c: Config, host: str, args: Vec<str>) -> str {
+    let want = match (try parse_attachment(args)) { .Ok(a) => a, .Err(e) => return "${e.exit_code()} ${e.message()}" }
+    shown(try plan_ssh(c, host, want))
+}
+
+test "ssh attaches to tmux by the name the configuration gives, or builds the command" {
+    let full = parse_config(full_toml())?
+    let small = parse_config(THREE_HOSTS)?
+    let tmux = "/run/current-system/sw/bin/tmux new-session -A -s"
+    let guard = "-o|ExitOnForwardFailure=yes|-o|ControlMaster=no|-o|ControlPath=none"
+    std.test.assert_eq("target", ssh_plan(full, "workbox", []), "ssh|tm-workbox")
+    std.test.assert_eq("alias", ssh_plan(full, "dev", []), "ssh|tm-dev")
+    std.test.assert_eq("session", ssh_plan(full, "workbox", ["agents"]), "ssh|-t|workbox|$tmux 'agents'")
+    std.test.assert_eq("alias session", ssh_plan(full, "dev", ["agents"]), "ssh|-t|dev|$tmux 'agents'")
+    std.test.assert_eq("no target", ssh_plan(small, "workbox", []), "ssh|-t|workbox|tmux new-session -A -s 'main'")
+    std.test.assert_eq("unknown", ssh_plan(small, "ghost", []), "ssh|tm-ghost")
+    std.test.assert_eq("forward", ssh_plan(full, "workbox", ["--forward", "5173"]), "ssh|$guard|-L|127.0.0.1:5173:localhost:5173|tm-workbox")
+    std.test.assert_eq("forwards", ssh_plan(full, "workbox", ["agents", "--forward", "3000", "--forward", "4000:5000"]),
+        "ssh|-t|$guard|-L|127.0.0.1:3000:localhost:3000|-L|127.0.0.1:4000:localhost:5000|workbox|$tmux 'agents'")
+    std.test.assert_eq("local", ssh_plan(full, "laptop", []), "tmux|new-session|-A|-s|main")
+    std.test.assert_eq("local alias", ssh_plan(full, "portable", ["local"]), "tmux|new-session|-A|-s|local")
+    for (args, says) in [
+        ("invalid/session", "session names may only contain"),
+        ("--forward 3000:invalid", "port"),
+        ("--forward 3000", "--forward requires a remote Fleet host"),
+    ] {
+        let got = ssh_plan(small, "laptop", words(args))
+        assert got.starts_with("2 ")
+        assert got.contains(says)
+    }
+    assert ssh_plan(small, "-oBatchMode=yes", []).starts_with("2 ")
+}
+
+test "shell and run pass arguments on as they came" {
+    let c = parse_config(THREE_HOSTS)?
+    std.test.assert_eq("remote", shown(try plan_shell(c, "workbox", ["-o", "RequestTTY=yes"], "/bin/fish")), "ssh|workbox|-o|RequestTTY=yes")
+    std.test.assert_eq("local", shown(try plan_shell(c, "laptop", ["-o", "RequestTTY=yes"], "/bin/fish")), "/bin/fish")
+    std.test.assert_eq("unknown", shown(try plan_shell(c, "ghost", [], "/bin/fish")), "ssh|ghost")
+    std.test.assert_eq("run", shown(try plan_run(c, "laptop", ["tool", "hello world", "-n"])), "tool|hello world|-n")
+    std.test.assert_eq("run there", shown(try plan_run(c, "workbox", ["printf", r"'%s\n'", "'hello world'"])), r"ssh|workbox|printf|'%s\n'|'hello world'")
+    std.test.assert_eq("run unknown", shown(try plan_run(c, "ghost", ["btop"])), "ssh|ghost|btop")
+}
+
+test "forwards bind to loopback and use the forward target" {
+    let full = parse_config(full_toml())?
+    let small = parse_config(THREE_HOSTS)?
+    let from = port(3000)?
+    for (c, host, there, tail) in [
+        (small.clone(), "workbox", "localhost", "|127.0.0.1:3000:localhost:4000|workbox"),
+        (small.clone(), "workbox", "[::1]", "|127.0.0.1:3000:[::1]:4000|workbox"),
+        (small.clone(), "ghost", "localhost", "|fleet-forward-ghost"),
+        (full.clone(), "dev", "localhost", "|fleet-forward-dev"),
+    ] {
+        let got = shown(try plan_forward(c, host, from, port(4000)?, there))
+        assert got.contains("|-N|")
+        std.test.assert_eq(got, got.ends_with(tail), true)
+    }
+    let (t3, local) = plan_t3(full, "workbox", .None)?
+    assert local.number() == 51001
+    assert std.text.join(t3.argv, "|").ends_with("|127.0.0.1:51001:127.0.0.1:51001|fleet-forward-workbox")
+    assert t3.argv.contains("ForwardAgent=no")
+    let (moved, _) = plan_t3(full, "workbox", .Some(port(51002)?))?
+    assert moved.argv.contains("127.0.0.1:51002:127.0.0.1:51001")
+    assert (try plan_t3(small, "workbox", .None)) is .Err(.Invalid(_))
+    assert (try plan_t3(small, "ghost", .None)) is .Err(.Invalid(_))
+}
+
+test "the desktop driver runs only on a machine with a desktop" {
+    let c = parse_config(THREE_HOSTS)?
+    std.test.assert_eq("here", shown(try plan_computer(c, "laptop")), "cua-driver|mcp")
+    let there = shown(try plan_computer(c, "studio"))
+    assert there.starts_with("ssh|-T|")
+    for option in ["|BatchMode=yes|", "|ForwardAgent=no|", "|ServerAliveInterval=15|", "|studio|sh -c ': fleet-computer;"] { assert there.contains(option) }
+    assert there.ends_with("exec cua-driver mcp'")
+    assert shown(try plan_computer(c, "dev")).contains("no GUI session")
+    assert shown(try plan_computer(c, "ghost")).starts_with("2 ")
+}
+
+test "copy has one remote end, and a local name with a colon stays local" {
+    let full = parse_config(full_toml())?
+    let small = parse_config(THREE_HOSTS)?
+    for (c, from, to, wants) in [
+        (small.clone(), "report.md", "dev", "scp|--|report.md|workbox:"),
+        (full.clone(), "report.md", "dev:/tmp/report.md", "scp|--|report.md|dev:/tmp/report.md"),
+        (small.clone(), "workbox:/tmp/a b.md", ".", "scp|--|workbox:/tmp/a b.md|."),
+        (small.clone(), "laptop:/tmp/report.md", "workbox:/tmp/", "scp|--|/tmp/report.md|workbox:/tmp/"),
+        (small.clone(), "laptop:notes:draft.md", "workbox:/tmp/", "scp|--|./notes:draft.md|workbox:/tmp/"),
+        (small.clone(), "laptop:/tmp/a:b", "workbox:/tmp/", "scp|--|/tmp/a:b|workbox:/tmp/"),
+        (small.clone(), "./report:final.md", "workbox", "scp|--|./report:final.md|workbox:"),
+        (small.clone(), "-report.md", "workbox", "scp|--|-report.md|workbox:"),
+    ] { std.test.assert_eq("$from $to", shown(try plan_copy(c, from, to, false)), wants) }
+    assert shown(try plan_copy(small, "src", "workbox", true)).starts_with("scp|-r|--|")
+    for (from, to, says) in [
+        ("report.md", "ghost:/tmp/", "copy remote host is not declared: ghost"),
+        ("one.md", "two.md", "remote"),
+        ("workbox:/tmp/one", "dev:/tmp/two", "remote"),
+        ("workbox:", ".", "HOST:PATH"),
+    ] {
+        let got = shown(try plan_copy(small, from, to, false))
+        assert got.starts_with("2 ")
+        std.test.assert_eq(got, got.contains(says), true)
+    }
+}
+
+test "forwards are found in either spelling of -L, and only in ssh itself" {
+    let rows = forward_rows(parse_processes(" 111 ssh -N -L 127.0.0.1:3000:localhost:3000 a\n 222 /usr/bin/ssh -n -L127.0.0.1:4000:localhost:4000 b\n 333 bash -c ssh\nnotapid ssh -L 127.0.0.1:5000:localhost:5000 x\n"))
+    assert rows == [
+        ForwardRow { pid: 111, local_port: 3000, spec: "127.0.0.1:3000:localhost:3000" },
+        ForwardRow { pid: 222, local_port: 4000, spec: "127.0.0.1:4000:localhost:4000" },
+    ]
+    assert forward_local_port("3000:localhost:3000") == Option.Some(3000)
+    let busy = message_of(try ensure_ports_free([port(4000)?], parse_processes("9 ssh -L 4000:localhost:1 a\n")))
+    assert busy.contains("local port 4000 already has an active SSH forward")
+    assert busy.contains("fleet forward delete 9")
+    for bad in ["-1", "all", "1 2", ""] { assert (try parse_pids([bad.clone()])).is_err() }
+}
+
+test "listening ports are read from ss or lsof, and half a listing is none" {
+    let ss = "@ss\nLISTEN 0 4096 127.0.0.1:5173 0.0.0.0:* users:((\"node\",pid=812,fd=21))\nLISTEN 0 128 [::]:22 [::]:*\n"
+    assert parse_ports("$ss@end\n") == PortsProbe.Listed([
+        ListeningPort { port: 22, address: "::", process: .None, pid: .None },
+        ListeningPort { port: 5173, address: "127.0.0.1", process: .Some("node"), pid: .Some(812) },
+    ])
+    assert parse_ports("noise from a login shell\n@lsof\nCOMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nnode 812 dev 22u IPv6 0xdef 0t0 TCP *:5173 (LISTEN)\n@end\n")
+        == PortsProbe.Listed([ListeningPort { port: 5173, address: "*", process: .Some("node"), pid: .Some(812) }])
+    assert parse_ports("@lsof\n@end\n") == PortsProbe.Listed([])
+    assert parse_ports("@none\n") is .NoTools
+    assert parse_ports("") is .Incomplete
+    assert parse_ports(ss) is .Incomplete
+}

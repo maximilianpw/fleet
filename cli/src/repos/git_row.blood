@@ -1,0 +1,56 @@
+/// Reads the line of Git facts a host prints for one checkout.
+namespace fleet
+
+/// `branch oid dirty untracked reason upstream cache ahead behind origin verification`
+priv fn parse_git(line: str) -> Option<CheckoutGit> {
+    match line {
+        "not_checkout" | "inaccessible" | "invalid_or_untrusted" | "timeout" | "unsupported_git" | "status_failed" =>
+            return .Some(.Error(line.clone())),
+        _ => (),
+    }
+    if has_control(line) { return .None }
+    let f = line.split(" ")
+    if f.len() != 11 { return .None }
+    let branch = f[0].clone()
+    let name = f[5].clone()
+    let origin = f[9].clone()
+    let reason_known = f[4] == "ok" || f[4] == "filters" || f[4] == "submodules"
+    let verified_known = f[10] == "not_checked" || f[10] == "skipped" || f[10] == "reachable" || f[10] == "failed"
+    let origin_known = origin == "absent" || origin == "unsupported" || is_repo_identity(origin)
+    if branch.is_empty() || branch.contains(":") || name.is_empty() || name.contains(":") { return .None }
+    if !reason_known || !verified_known || !origin_known { return .None }
+    let dirty = parse_flag(f[2]) ?? return .None
+    let untracked = parse_flag(f[3]) ?? return .None
+    let unborn = f[1] == "(initial)"
+    let head: Option<str> = if unborn { .None } else { .Some(parse_oid(f[1]) ?? return .None) }
+    let clean_read = f[4] == "ok"
+    .Some(.Read(GitState {
+        branch: if branch == "(detached)" { Option.None } else { .Some(branch) }
+        head
+        unborn
+        dirty: if clean_read { .Some(dirty) } else { Option.None }
+        untracked
+        unverified_reason: if clean_read { Option.None } else { .Some(f[4].clone()) }
+        upstream: parse_upstream(name, f[6], f[7], f[8]) ?? return .None
+        origin
+        verification: f[10].clone()
+    }))
+}
+
+priv fn parse_upstream(name: str, cache: str, ahead: str, behind: str) -> Option<Upstream> {
+    if name == "-" && cache == "-" && ahead == "-" && behind == "-" { return .Some(.None) }
+    if cache == "-" || (ahead == "-" && behind == "-") { return .Some(.Missing(name.clone())) }
+    .Some(.Cached {
+        name: name.clone()
+        commit: parse_oid(cache) ?? return .None
+        ahead: parse_decimal(std.text.strip_prefix(ahead, "+") ?? return .None) ?? return .None
+        behind: parse_decimal(std.text.strip_prefix(behind, "-") ?? return .None) ?? return .None
+    })
+}
+
+priv fn parse_flag(text: str) -> Option<bool> { match text { "0" => .Some(false), "1" => .Some(true), _ => .None } }
+
+pub fn parse_oid(text: str) -> Option<str> {
+    if text.len() != 40 && text.len() != 64 { return .None }
+    if text.find_byte_from(0, { b => !std.text.is_ascii_hexdigit(b) }).is_some() { .None } else { .Some(text.clone()) }
+}

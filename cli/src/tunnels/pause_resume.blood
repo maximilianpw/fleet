@@ -1,0 +1,65 @@
+/// `fleet tunnel pause` and `resume`.
+namespace fleet
+
+pub fn pause_tunnel(c: Config, port: Port) -> str needs { Exec, std.sys.Env, std.sys.Fs } fails { Error } {
+    let (_, target) = supervised(c, port, seating()?.uid)?
+    if !launchctl_ok(["disable", target.clone()]) { fail .Failed("fleet: failed to persist pause for $target") }
+    match read_job(target) {
+        .Loaded(_) => if !launchctl_ok(["bootout", "--wait", target.clone()]) {
+            fail .Failed("fleet: failed to stop managed tunnel job $target")
+        },
+        .Missing => (),
+        .Unknown => fail job_unknown(target),
+    }
+    "fleet: paused managed tunnel for local port $port\n"
+}
+
+pub fn resume_tunnel(c: Config, port: Port) -> str needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Net } fails { Error } {
+    let at = seating()?
+    let (m, target) = supervised(c, port, at.uid)?
+    let seen = observe(m, c.supervisor, at.uid)
+    if seen.job.state is .Unknown { fail job_unknown(target) }
+    match seen.holder {
+        .Tunnel => if seen.job.state is .Running {
+            return "fleet: managed tunnel for local port $port is already running\n"
+        },
+        .Other => fail .Failed("fleet: local port $port is occupied by an unrelated process; not killing it.\nfleet: stop that listener, then retry resume. Pause remains in effect."),
+        .Unknown => fail .Failed("fleet: could not verify local port $port listener ownership; not changing pause state."),
+        .Nobody => (),
+    }
+    let plist = launch_agent_plist(at.home, m.label)
+    if !is_file(plist) { fail .Failed("fleet: launchd plist missing: $plist (re-apply Home Manager on this Mac)") }
+    if !launchctl_ok(["enable", target.clone()]) { fail .Failed("fleet: failed to clear pause for $target") }
+
+    let job = job_state(c.supervisor, at.uid, m.label)
+    if job.state is .Unknown { fail job_unknown(target) }
+    if !job.loaded {
+        if !launchctl_ok(["bootstrap", gui_domain(at.uid), plist]) { fail .Failed("fleet: failed to load managed tunnel job $target") }
+        job = job_state(c.supervisor, at.uid, m.label)
+        if job.state is .Unknown { fail job_unknown(target) }
+    }
+    // After a package update launchd can keep the replacement job loaded and stopped.
+    if !(job.state is .Running) && !launchctl_ok(["kickstart", target.clone()]) {
+        fail .Failed("fleet: failed to start managed tunnel job $target")
+    }
+    "fleet: resumed managed tunnel for local port $port\n"
+}
+
+priv fn supervised(c: Config, port: Port, uid: u32) -> (Mapping, str) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if c.supervisor is .None {
+        fail .Invalid("fleet: managed tunnels are supervised by macOS launchd; this host has no tunnel supervisor.")
+    }
+    require_launchctl()?
+    let i = c.mappings.find_index({ m => m.local_port == port }) ?? fail Error.Invalid("fleet: no managed tunnel for local port $port")
+    let m = c.mappings[i].clone()
+    let target = gui_target(uid, m.label)
+    (m, target)
+}
+
+pub fn require_launchctl() needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if std.sys.which("launchctl", .BinaryOnly).is_none() {
+        fail .Failed("fleet: launchctl is required to manage Darwin tunnel jobs")
+    }
+}
+
+priv fn job_unknown(target: str) -> Error { .Failed("fleet: could not read launchd state for $target") }

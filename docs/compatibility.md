@@ -35,9 +35,9 @@ tests here is not acceptance on live hosts.
 
 ## Post-baseline tunnel recovery
 
-Internal reconnect is an intentional Rust reliability change, not preserved
+Internal reconnect is an intentional reliability change, not preserved
 Bash behavior. Live Joyce acceptance showed that launchd could leave a failed
-runner stopped in GUI-domain `on-demand-only` mode. The Rust runner therefore
+runner stopped in GUI-domain `on-demand-only` mode. The runner therefore
 owns transport recovery. It keeps at most one SSH child and retries unexpected
 clean exits, nonzero exits, spawn failures, and failed startup-listener checks
 after 30 seconds. The backoff is interruptible, and a healthy child has no
@@ -260,7 +260,7 @@ on the remote host.
 - Windows.
 
 Nix-wrapped binaries get OpenSSH, tmux, lsof, and Linux process tools on PATH.
-A Cargo-installed binary reports missing SSH, tmux, process-list, and signal
+A binary built outside Nix reports missing SSH, tmux, process-list, and signal
 tools when an operation needs them. A failed lsof ownership probe stays
 `unknown`, so Fleet refuses unsafe tunnel mutations rather than guessing. The
 runner likewise keeps its SSH child when `lsof` cannot be started; a check
@@ -275,11 +275,12 @@ tools, or task-created child processes. They must not contact real hosts, use
 live launchctl, or signal existing user processes.
 
 Linux CI can evaluate Darwin Home Manager outputs with a placeholder package
-and must not build a Darwin Rust package to do that. A Linux-only pass is not
+and must not build a Darwin package to do that. A Linux-only pass is not
 Darwin runtime verification. Until macOS package and launchd tests actually
-run, the cross-platform gate is BLOCKED.
+run, the cross-platform gate is BLOCKED. The Blood rewrite reopened this gate:
+on Linux its macOS code was only compiled, not linked or run.
 
-Installed cutover is a later approval. The Rust runner changes LaunchAgent
+Installed cutover is a later approval. The runner changes LaunchAgent
 `ProgramArguments` and may restart existing jobs on activation. That is not
 disruption-free. Keep the labels.
 

@@ -1,0 +1,20 @@
+/// What launchd starts for each managed tunnel: `fleet-tunnel-runner LOCAL_PORT SSH_ARGS...`.
+namespace fleet_tunnel_runner
+
+pub fn main() -> u8 {
+    provide { fleet.Live } {
+        try {
+            let job = fleet.parse_runner(std.os.args())?
+            fleet.run_tunnel(job, fleet.RunnerSetup {})?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("fleet-tunnel-runner: ${kind.message()}")
+                1
+            },
+            e => {
+                std.sys.Stdio.eprintln(e.message())
+                e.exit_code()
+            },
+        }
+    }
+}

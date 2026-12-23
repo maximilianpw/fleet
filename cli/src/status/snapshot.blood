@@ -1,0 +1,64 @@
+/// Asks every host for its state, all at once. `fleet status` and `fleet agents` show the result.
+namespace fleet
+
+@derive(Eq)
+pub struct Snapshot {
+    pub host: str
+    pub presence: Presence
+    pub reach: Reach
+    pub tools: Tools
+    /// `.None` when agent state could not be read, which is not the same as no agents.
+    pub agents: Option<Vec<AgentRecord>>
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Reach {
+    Local
+    Reachable
+    /// Tailscale says it is offline, so nobody waited for SSH to time out.
+    Skipped
+    Auth
+    Unavailable
+}
+
+priv fn take_snapshots(c: Config, names: Vec<str>, where: Option<str>) -> Vec<Snapshot>
+    needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let filter = Filter.parse_optional(where)?
+    let presence = presence_of_all(c, read_tailnet())
+    let hosts = select_hosts(c, names, filter, presence)?
+    gather(c, hosts, presence, Remote.open(), (try agent_state_dir()).ok(), now_secs())
+}
+
+pub fn gather(c: Config, hosts: Vec<str>, presence: Map<str, Presence>, r: Remote, state_dir: Option<str>, now: u64) -> Vec<Snapshot>
+    needs { Exec, std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.for_n_bounded(hosts.len(), FAN_OUT, { i =>
+        snapshot(c, hosts[i], presence.get_cloned(hosts[i]) ?? Presence.Unknown, r, state_dir, now)
+    })
+}
+
+priv fn snapshot(c: Config, name: str, move presence: Presence, r: Remote, state_dir: Option<str>, now: u64) -> Snapshot
+    needs { Exec, std.sys.Fs } {
+    let out = Snapshot { host: name.clone(), presence, reach: .Unavailable, tools: NO_TOOLS.clone(), agents: .None }
+    let .Some(found) = c.resolve(name) else { return out }
+    if found.is_local {
+        out.reach = .Local
+        out.tools = local_tools()
+        if state_dir is .Some(dir) { out.agents = (try local_agents(dir, tmux_panes(), now)).ok() }
+        return out
+    }
+    if out.presence is .Offline(_) {
+        out.reach = .Skipped
+        return out
+    }
+    let reply = r.run(Endpoint.of(found), probe_script(found.host.tmux_command))
+    let probe = parse_probe(reply.stdout)
+    if !reply.success() && !probe.complete {
+        out.reach = if ssh_failure(reply.stderr) is .Auth { .Auth } else { .Unavailable }
+        return out
+    }
+    out.reach = .Reachable
+    out.tools = probe.tools.clone()
+    out.agents = probe.agents.clone()
+    out
+}

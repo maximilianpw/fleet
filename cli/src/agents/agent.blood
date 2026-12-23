@@ -1,0 +1,108 @@
+/// What a coding agent last reported. Other machines read these records through
+/// `fleet agents --local --json`, so the fields are a wire format between Fleet versions.
+namespace fleet
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum AgentState {
+    Running
+    NeedsInput
+    Done
+    Idle
+    /// The pane no longer exists. Fleet decides this; no hook reports it.
+    Gone
+}
+
+pub fn AgentState.label(s: AgentState) -> str {
+    match s {
+        .Running => "● running",
+        .NeedsInput => "▲ needs you",
+        .Done => "✓ done",
+        .Idle => "· idle",
+        .Gone => "◦ gone",
+    }
+}
+
+pub fn AgentState.is_busy(s: AgentState) -> bool { s is .Running || s is .NeedsInput }
+
+@derive(Eq, std.Json)
+pub struct AgentRecord {
+    pub version: u32
+    pub key: str
+    pub agent: str
+    pub state: AgentState
+    @std.Json(omit_empty: true)
+    pub task: Option<str>
+    @std.Json(omit_empty: true)
+    pub request: Option<str>
+    @std.Json(omit_empty: true)
+    pub message: Option<str>
+    @std.Json(omit_empty: true)
+    pub session_id: Option<str>
+    @std.Json(omit_empty: true)
+    pub transcript: Option<str>
+    @std.Json(omit_empty: true)
+    pub resume_command: Option<str>
+    @std.Json(omit_empty: true)
+    pub cwd: Option<str>
+    @std.Json(omit_empty: true)
+    pub tmux_session: Option<str>
+    @std.Json(omit_empty: true)
+    pub tmux_pane: Option<str>
+    /// The tmux server's PID. A restarted server hands out the same pane ids again.
+    @std.Json(omit_empty: true)
+    pub tmux_server: Option<u32>
+    pub updated_at: u64
+    @std.Json(omit_empty: true)
+    pub revision: Option<u64>
+}
+
+const RECORD_VERSION: u32 = 1
+
+pub fn AgentRecord.detail(r: AgentRecord) -> str {
+    match r.state {
+        .NeedsInput => (r.request ?? r.task ?? "").clone(),
+        .Done | .Idle => (r.message ?? r.task ?? "").clone(),
+        .Running | .Gone => (r.task ?? "").clone(),
+    }
+}
+
+/// The recorded command, or the known form for Claude Code and Codex. The id came from a hook
+/// payload and ends up in a shell on another host, so the known forms take only a safe one.
+pub fn AgentRecord.resume(r: AgentRecord) -> Option<str> {
+    if r.resume_command.is_some() { return r.resume_command.clone() }
+    let id = (r.session_id ?? return .None).clone()
+    if !is_safe_session(id) { return .None }
+    match r.agent {
+        "claude" | "claude-code" => .Some("claude --resume $id"),
+        "codex" => .Some("codex resume $id"),
+        _ => .None,
+    }
+}
+
+/// `.None` for a record from a newer Fleet, or a state this one does not know.
+priv fn readable_record(json: str) -> Option<AgentRecord> {
+    let record = (try std.json.decode<AgentRecord>(json)).ok() ?? return .None
+    if record.version > RECORD_VERSION { .None } else { .Some(record) }
+}
+
+/// Records from another host. One that cannot be read does not hide the rest; `.None` when the
+/// text is not a list.
+pub fn parse_agent_records(json: str) -> Option<Vec<AgentRecord>> {
+    let value = (try std.json.Value.parse(json)).ok() ?? return .None
+    if !value.is_array() { return .None }
+    let out: Vec<AgentRecord> = []
+    for i in 0..value.len() {
+        let .Some(item) = value.at_view(i) else { continue }
+        if readable_record(item.encode()) is .Some(record) { out.push(record.clone()) }
+    }
+    .Some(out)
+}
+
+pub fn age_label(now: u64, then: u64) -> str {
+    let secs = if now > then { now - then } else { 0 }
+    if secs < 60 { "${secs}s" }
+    else if secs < 3600 { "${secs / 60}m" }
+    else if secs < 86_400 { "${secs / 3600}h" }
+    else { "${secs / 86_400}d" }
+}

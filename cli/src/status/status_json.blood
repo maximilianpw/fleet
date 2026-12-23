@@ -1,0 +1,44 @@
+/// `fleet status --json` and `fleet agents --json`.
+namespace fleet
+
+@derive(std.Json)
+priv struct SnapshotJson {
+    host: str
+    presence: Presence
+    reach: Reach
+    @std.Json(raw: true)
+    fleet: str
+    tmux: TmuxFound
+    sessions: Vec<TmuxSession>
+    agents: Option<Vec<AgentRecord>>
+}
+
+@derive(std.Json)
+priv struct StatusJson { current_host: str, hosts: Vec<SnapshotJson> }
+
+@derive(std.Json)
+priv struct AgentsJson { agents: Option<Vec<AgentRecord>>, host: str, reach: Reach }
+
+@derive(std.Json)
+priv struct VersionJson { version: str }
+
+pub fn status_json(current: str, snapshots: Vec<Snapshot>) -> str {
+    let hosts = [SnapshotJson {
+        host: s.host.clone()
+        presence: s.presence.clone()
+        reach: s.reach
+        fleet: match s.tools.fleet {
+            .Version(version) => std.json.encode(VersionJson { version: version.clone() }),
+            .Missing => "\"missing\"",
+            .Unknown => "\"unknown\"",
+        }
+        tmux: s.tools.tmux
+        sessions: s.tools.sessions.clone()
+        agents: s.agents.clone()
+    } for s in snapshots]
+    pretty(StatusJson { current_host: current.clone(), hosts })
+}
+
+pub fn agents_json(snapshots: Vec<Snapshot>) -> str {
+    pretty([AgentsJson { agents: s.agents.clone(), host: s.host.clone(), reach: s.reach } for s in snapshots])
+}

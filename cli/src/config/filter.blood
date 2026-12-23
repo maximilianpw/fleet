@@ -1,0 +1,110 @@
+/// `--where`: a comma-separated AND of `key=value`, `key!=value`, `flag` and `!flag`.
+namespace fleet
+
+@derive(Copy, Eq)
+priv enum HostText { Name, Os, Role, User }
+
+@derive(Copy, Eq)
+priv enum HostFlag { Gui, LongRunningAgents, ClientEnrolled, Local, Online }
+
+@derive(Eq)
+priv enum Term {
+    Text { field: HostText, value: str, expected: bool }
+    Flag { field: HostFlag, expected: bool }
+}
+
+@derive(Eq)
+pub struct Filter { pub source: str, priv terms: Vec<Term> }
+
+pub fn Filter.parse(source: str) -> Filter fails { Error } {
+    let terms: Vec<Term> = []
+    for raw in source.split(",") {
+        let text = raw.trim()
+        if text.is_empty() { fail .Invalid("fleet: empty --where term") }
+        terms.push(parse_term(text)?)
+    }
+    Filter { source: source.clone(), terms }
+}
+
+pub fn Filter.parse_optional(source: Option<str>) -> Option<Filter> fails { Error } {
+    match source {
+        .Some(text) => .Some(Filter.parse(text)?),
+        .None => .None,
+    }
+}
+
+priv fn parse_term(text: str) -> Term fails { Error } {
+    if split_once(text, "!=") is .Some((key, value)) { return compare(key.trim(), value.trim(), false)? }
+    if split_once(text, "=") is .Some((key, value)) { return compare(key.trim(), value.trim(), true)? }
+    let expected = !text.starts_with("!")
+    let key = if expected { text.clone() } else { text[1..].trim() }
+    .Flag { field: host_flag(key) ?? fail unknown_key(key), expected }
+}
+
+priv fn compare(key: str, value: str, expected: bool) -> Term fails { Error } {
+    if host_flag(key) is .Some(field) {
+        let on = match value {
+            "true" | "yes" | "1" => true,
+            "false" | "no" | "0" => false,
+            _ => fail .Invalid("fleet: --where flag '$key' expects true or false, got '$value'"),
+        }
+        return .Flag { field, expected: on == expected }
+    }
+    let field: HostText = match key {
+        "name" | "host" => .Name,
+        "os" => .Os,
+        "role" => .Role,
+        "user" => .User,
+        _ => fail unknown_key(key),
+    }
+    .Text { field, value: value.clone(), expected }
+}
+
+priv fn unknown_key(key: str) -> Error {
+    .Invalid("fleet: unknown --where key '$key' (use name, os, role, user, gui, long_running_agents, client_enrolled, local, online)")
+}
+
+priv fn host_flag(key: str) -> Option<HostFlag> {
+    match key.replace("-", "_") {
+        "gui" => .Some(.Gui),
+        "long_running_agents" | "agents" => .Some(.LongRunningAgents),
+        "client_enrolled" | "enrolled" => .Some(.ClientEnrolled),
+        "local" => .Some(.Local),
+        "online" => .Some(.Online),
+        _ => .None,
+    }
+}
+
+pub fn Filter.needs_online(f: Filter) -> bool {
+    f.terms.find_index({ t => t is .Flag { field: .Online, .. } }).is_some()
+}
+
+/// `online` is `.None` when presence is unknown. A filter that asks for it then fails: a guess
+/// could send work to a host that is asleep.
+pub fn Filter.matches(f: Filter, c: Config, h: Host, online: Option<bool>) -> bool fails { Error } {
+    for term in f.terms {
+        let ok = match term {
+            .Text { field, value, expected } => {
+                let hit = match field {
+                    .Name => h.name == value || h.aliases.contains(value),
+                    .Os => std.text.eq_ignore_ascii_case(h.os, value),
+                    .Role => std.text.eq_ignore_ascii_case(h.role, value),
+                    .User => h.user == value,
+                }
+                hit == expected
+            },
+            .Flag { field, expected } => {
+                let actual = match field {
+                    .Gui => h.gui,
+                    .LongRunningAgents => h.long_running_agents,
+                    .ClientEnrolled => h.client_enrolled,
+                    .Local => h.name == c.current_host,
+                    .Online => online ?? fail Error.Invalid("fleet: --where online needs Tailscale status, which is unavailable"),
+                }
+                actual == expected
+            },
+        }
+        if !ok { return false }
+    }
+    true
+}

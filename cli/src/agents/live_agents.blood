@@ -1,0 +1,47 @@
+/// This machine's agents, without those whose pane or session is long gone.
+namespace fleet
+
+const GONE_RETENTION_SECS: u64 = 86_400
+
+/// Without a pane there is no sign of life to check, so a week of silence is the only evidence.
+const SILENT_RETENTION_SECS: u64 = 604_800
+
+pub fn local_agents(dir: str, panes: Panes, now: u64) -> Vec<AgentRecord> needs { std.sys.Fs } fails { Error } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { e => fail state_io_failed(dir, e) }
+    if !exists { return [] }
+    with_records(dir, { => sweep_records(dir, panes, now)? })?
+}
+
+priv fn sweep_records(dir: str, panes: Panes, now: u64) -> Vec<AgentRecord> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<AgentRecord> = []
+    for stored in read_records(dir)? {
+        let record = stored.record.clone()
+        let silent = if now > record.updated_at { now - record.updated_at } else { 0 }
+        if record.tmux_pane.is_none() {
+            if silent > SILENT_RETENTION_SECS { remove_record(stored.path)?; continue }
+        } else if session_of(record, panes) is .Some(session) {
+            record.tmux_session = session.clone()
+        } else {
+            if silent > GONE_RETENTION_SECS { remove_record(stored.path)?; continue }
+            record.state = .Gone
+        }
+        out.push(record)
+    }
+    out
+}
+
+/// The pane's current session, or `.None` when the pane is gone.
+priv fn session_of(r: AgentRecord, panes: Panes) -> Option<Option<str>> {
+    match panes {
+        .Unknown => .Some(r.tmux_session.clone()),
+        .NoServer => .None,
+        .Live(live) => {
+            for pane in live {
+                if pane.id == (r.tmux_pane ?? "") && pane.server == (r.tmux_server ?? pane.server) {
+                    return .Some(.Some(pane.session.clone()))
+                }
+            }
+            .None
+        },
+    }
+}

@@ -89,11 +89,17 @@ you:
 }
 ```
 
-**Cargo** (Rust 1.95 or newer):
+**From source**, with exactly [Blood](https://github.com/anomalyco/blood) 0.0.19 (macOS
+on Apple silicon, or x86-64 Linux with AVX2):
 
 ```sh
-cargo install --locked --git https://github.com/maximilianpw/fleet --tag v1.1.0 fleet
+git clone https://github.com/maximilianpw/fleet && cd fleet
+blood build fleet.main -o fleet
+blood build fleet_tunnel_runner.main -o fleet-tunnel-runner
 ```
+
+Releases up to v1.1.0 were written in Rust and still install with Cargo from
+their tags.
 
 Shell completions: `fleet completions bash|zsh|fish`. The Nix package
 installs them for you.
@@ -237,7 +243,8 @@ This repository is a small monorepo:
 
 | Path | What |
 | --- | --- |
-| `cli/` | The Fleet CLI (Rust) and its tests |
+| `cli/` | The Fleet CLI, written in Blood, and its tests ([map of the code](cli/README.md)) |
+| `tunnel-runner/` | The small program launchd runs for each managed tunnel |
 | `nix/` | Nix packages, the Home Manager module, NixOS modules and tests |
 | `apps/cliproxy-ui/` | A management UI for CLIProxyAPI, packaged as one HTML file |
 | `services/cliproxy-quota/` | A quota endpoint for CLIProxyAPI ([README](services/cliproxy-quota/README.md)) |
@@ -252,16 +259,16 @@ the CLI.
 Run these inside `nix develop`.
 
 ```sh
-cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
-RUSTFLAGS="-D warnings" FLEET_REQUIRE_FISH=1 FLEET_REQUIRE_GIT=1 cargo test --locked --all-targets
+blood check
+blood build fleet.main -o result-fleet
+FLEET_BIN=$PWD/result-fleet blood test cli tunnel-runner
 nix build path:$PWD#fleet --no-link
 alejandra --check flake.nix nix
 ```
 
 The tests never contact real hosts. They use temporary home directories and
-fake `ssh`, `tmux`, and `tailscale` executables. CI runs the Cargo suite on
-Linux and macOS, plus the Nix checks for every package. The full check list
+fake `ssh`, `tmux`, and `tailscale` executables. Building the
+Nix package runs the whole suite, and CI does that on Linux and macOS. The full check list
 is in [AGENTS.md](AGENTS.md).
 
 ## Docs

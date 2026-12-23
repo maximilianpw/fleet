@@ -1,3 +1,0 @@
-disabled services = {
-	"org.nix-community.home.fleet-tunnel-3000" => disabled
-};

@@ -1,0 +1,20 @@
+/// What `fleet doctor` prints.
+namespace fleet
+
+@derive(std.Json)
+priv struct DiagnosisJson { error: Option<str>, events: Vec<Finding>, healthy: bool, host: str }
+
+/// `doctor HOST` prints bare lines and one JSON object; every other form heads each host and
+/// prints an array, even for one host.
+pub fn render_doctor(all: Vec<Diagnosis>, one: bool, json: bool) -> str {
+    if json {
+        let rows: Vec<DiagnosisJson> = []
+        for d in all {
+            let error: Option<str> = match d.stopped { .Some(e) => .Some(e.message().to_owned()), .None => .None }
+            rows.push(DiagnosisJson { error, events: d.findings.clone(), healthy: d.healthy(), host: d.host.clone() })
+        }
+        return if one { pretty(rows[0]) } else { pretty(rows) }
+    }
+    if one { return all[0].render() }
+    std.text.join(["== ${d.host} ==\n${d.render()}" for d in all], "\n")
+}

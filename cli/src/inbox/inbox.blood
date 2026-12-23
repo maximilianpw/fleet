@@ -1,0 +1,50 @@
+/// `fleet inbox`: one list of local work, most urgent first. It names what needs attention without
+/// repeating what was said: hook requests and job output stay out of it.
+namespace fleet
+
+pub fn run_inbox(watch: bool, json: bool)
+    needs { Exec, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { Error } {
+    let root = jobs_root()?
+    if watch { return watch_inbox(root)? }
+    let inbox = read_inbox(root)?
+    if json { return write_line(InboxJson { rows: [r.item.clone() for r in inbox.rows], warnings: inbox.warnings.clone() })? }
+    write_stdout(render_inbox(inbox))?
+}
+
+priv fn read_inbox(root: str) -> Inbox needs { Exec, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let warnings: Vec<str> = []
+    let jobs = list_jobs(root)?
+    let panes = herdr_panes() ?? { warnings.push("Herdr unavailable; showing other sources"); [] }
+    let hooks = try { local_agents(agent_state_dir()?, tmux_panes(), now_secs())? } catch {
+        _ => { warnings.push("Fleet hook records unavailable"); [] },
+    }
+    Inbox { rows: merge_inbox(jobs, panes, hooks, now_ms()), warnings }
+}
+
+@derive(Eq)
+pub struct Inbox { pub rows: Vec<InboxRow>, pub warnings: Vec<str> }
+
+@derive(std.Json)
+priv struct InboxJson { rows: Vec<InboxItem>, warnings: Vec<str> }
+
+pub fn render_inbox(inbox: Inbox) -> str {
+    let out = ""
+    for warning in inbox.warnings { out.push("$warning\n") }
+    if inbox.rows.is_empty() { out.push("No local work reported.\n") }
+    let group: Option<Urgency> = .None
+    for row in inbox.rows {
+        if group != Option.Some(row.item.group) {
+            group = .Some(row.item.group)
+            out.push("\n${row.item.group.title()}\n")
+        }
+        out.push("  ${inbox_line(row.item)}\n")
+    }
+    out
+}
+
+pub fn inbox_line(item: InboxItem) -> str {
+    let dir = file_name(item.directory)
+    printable("${fit(if dir.is_empty() { "—" } else { dir }, 16)} ${fit(item.name, 19)} ${pad(item.detail, 27)} ${item.source} ${item.id}")
+}
+
+priv fn fit(text: str, width: u64) -> str { pad(take_chars(text, width), width) }

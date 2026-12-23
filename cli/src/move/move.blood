@@ -1,0 +1,92 @@
+/// `fleet move HOST SESSION TARGET`: hands an idle agent session to another machine with its
+/// conversation. Every check runs before anything starts on the target, and the source session
+/// ends only once the target session is confirmed running. `run_move` has the steps in order.
+namespace fleet
+
+pub struct MoveRequest { pub host: str, pub session: str, pub target: str, pub keep: bool, pub force: bool }
+
+priv struct Side { name: str, at: Endpoint, tmux: str, is_local: bool }
+
+priv fn side_of(c: Config, token: str) -> Side fails { Error } {
+    let r = c.require(token)?
+    Side { name: r.host.name.clone(), at: Endpoint.of(r), tmux: if r.is_local { "tmux" } else { r.host.tmux_command.clone() }, is_local: r.is_local }
+}
+
+priv fn step_failed(host: str, reason: str) -> Error { .Failed("fleet: $host: $reason") }
+
+priv fn reply_failed(host: str, reply: Reply, reason: str) -> Error {
+    let detail = printable_lines(reply.stderr.trim())
+    step_failed(host, if reply.timed_out { "$reason (timed out)" } else if detail.is_empty() { reason.clone() } else { "$reason: $detail" })
+}
+
+priv fn read_home(s: Side, r: Remote) -> str needs { Exec } fails { Error } {
+    let reply = r.run(s.at, r#": fleet-target-home; echo "home=$HOME""#)
+    let facts = (try parse_facts(reply.stdout)).ok() ?? Map.new()
+    let home = facts.get_cloned("home") ?? ""
+    if !reply.success() || home.is_empty() { fail reply_failed(s.name, reply, "cannot read the home directory") }
+    validate_script_value(home)?
+    if !is_plain_absolute(home) { fail step_failed(s.name, "reported a home directory that is not a plain absolute path: ${printable(home)}") }
+    home
+}
+
+priv fn checked_path(host: str, what: str, path: str) fails { Error } {
+    validate_script_value(path)?
+    if !is_plain_absolute(path) { fail step_failed(host, "$what is not a plain absolute path: ${printable(path)}") }
+}
+
+pub fn run_move(c: Config, q: MoveRequest) needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    validate_session(q.session)?
+    let from = side_of(c, q.host)?
+    let to = side_of(c, q.target)?
+    if from.name == to.name { fail .Invalid("fleet: move needs two different hosts") }
+    let r = Remote.open()
+    let session = q.session.clone()
+
+    let agent = agent_to_move(from, q, r)?
+    let resume = agent.resume() ?? fail Error.Failed("fleet: agent '${printable(agent.agent)}' has no known resume command; report one with `fleet hook set --resume-command`")
+    let cwd = agent.cwd ?? fail Error.Failed("fleet: the agent record has no cwd; it cannot be moved")
+    if agent.resume_command.is_none() && agent.transcript.is_none() {
+        fail .Failed("fleet: the agent record has no transcript path; it cannot be moved")
+    }
+    validate_script_value(resume)?
+    checked_path(from.name, "the agent's working directory", cwd)?
+    if agent.transcript is .Some(path) { checked_path(from.name, "the transcript path", path)? }
+    write_stdout("fleet: moving $session (${printable(agent.agent)}) from ${from.name} to ${to.name}\n")?
+
+    let repo = read_source_repo(from, cwd, r)?
+    let target_home = read_home(to, r)?
+    let top = rehome(repo.top, repo.home, target_home)
+        ?? fail step_failed(from.name, "the checkout ${printable(repo.top)} is outside the home directory, so its place on ${to.name} is unknown")
+    let dir = rehome(cwd, repo.top, top)
+        ?? fail step_failed(from.name, "the agent's working directory ${printable(cwd)} is not inside the checkout ${printable(repo.top)}")
+
+    write_stdout("fleet: preparing ${repo.branch} on ${to.name} at $top\n")?
+    let prepared = r.run_within(to.at, target_prep_script(repo, top, to.tmux, session), TRANSFER_LIMIT)
+    if !prepared.success() { fail reply_failed(to.name, prepared, target_prep_failure(prepared.code)) }
+
+    if agent.transcript is .Some(source) {
+        let destination = target_transcript(agent.agent, source, repo.home, target_home, dir)
+            ?? fail step_failed(from.name, "the transcript ${printable(source)} is outside the home directory")
+        write_stdout("fleet: copying the transcript to $destination\n")?
+        copy_transcript(from, to, source, destination, r)?
+    }
+
+    write_stdout("fleet: starting `$resume` in tmux session $session on ${to.name}\n")?
+    let started = r.run(to.at, start_script(to.tmux, session, dir, resume))
+    if !started.success() {
+        fail reply_failed(to.name, started, if started.timed_out || (started.code != 40 && started.code != 41) {
+            "could not confirm the session started; the source session was left running, and $session may already be running on ${to.name} (check with: fleet ssh ${to.name} $session)"
+        } else if started.code == 41 {
+            "the resumed session exited right away; the source session was left running"
+        } else {
+            "starting the tmux session failed; the source session was left running"
+        })
+    }
+
+    if q.keep {
+        write_stdout("fleet: kept the source session on ${from.name}\n")?
+    } else if end_source(from, agent, session, r) is .Some(why) {
+        fail .Status { code: 3, message: "fleet: $session now runs on ${to.name}, but it was not ended on ${from.name}: $why; end it there yourself once you have checked it, then attach with: fleet ssh ${to.name} $session" }
+    }
+    write_stdout("fleet: moved $session to ${to.name}; attach with: fleet ssh ${to.name} $session\n")?
+}

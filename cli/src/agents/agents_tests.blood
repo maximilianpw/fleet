@@ -1,0 +1,108 @@
+/// What a hook may write, and when a record stops counting.
+namespace fleet
+
+fn hook_of(line: str) -> str {
+    match (try parse_hook(words(line))) { .Ok(h) => match h.verb { .Set(state) => state.label().clone(), .Clear => "clear" }, .Err(e) => "${e.exit_code()}" }
+}
+
+test "hook arguments" {
+    let h = parse_hook(words("set --state needs-input --agent claude --from-hook-json"))?
+    assert h == Hook { verb: .Set(.NeedsInput), report: Report { agent: .Some("claude") }, from_json: true }
+    assert hook_of("clear --session-id abc") == "clear"
+    for bad in ["set", "set --state sleeping", "set --state done --bogus x", "set --state done --task", "jump", ""] { std.test.assert_eq(bad, hook_of(bad), "1") }
+}
+
+test "a payload fills what the flags left open" {
+    let r = Report { task: .Some("explicit") }
+    merge_payload(mut r, .Some(.Running), r#"{"session_id":"s1","transcript_path":"/t.jsonl","cwd":"/repo","prompt":"from payload"}"#)
+    assert r == Report { task: .Some("explicit"), session_id: .Some("s1"), transcript: .Some("/t.jsonl"), cwd: .Some("/repo") }
+    let asks = Report {}
+    merge_payload(mut asks, .Some(.NeedsInput), r#"{"tool_name":"Bash"}"#)
+    assert asks.request == Option.Some("permission: Bash")
+    let none = Report {}
+    merge_payload(mut none, .Some(.Done), "not json")
+    assert none == Report {}
+}
+
+fn in_pane(id: str, server: u32, session: Option<str>) -> Seat { Seat { pane: .Some(id.clone()), server: .Some(server), session: session.clone() } }
+
+fn live(server: u32, id: str, session: str) -> Panes { .Live([Pane { server, id: id.clone(), session: session.clone() }]) }
+
+test "a record follows its conversation, its pane and its tmux server" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-agents")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let dir = scratch.join("agents")?
+        let claude = Report { agent: .Some("claude"), session_id: .Some("s1"), cwd: .Some("/repo") }
+        let first = claude.clone()
+        first.task = .Some("fix   the\n\x1b[31mbuild")
+        let _ = set_record(dir, .Running, first, in_pane("%3", 7, .Some("main")), 100)?
+        let asks = claude.clone()
+        asks.request = .Some("permission: Bash")
+        let waiting = set_record(dir, .NeedsInput, asks, in_pane("%3", 7, .None), 110)?
+        assert waiting.key == "pane-3"
+        assert waiting.task == Option.Some("fix the [31mbuild")
+        assert waiting.tmux_session == Option.Some("main")
+        assert waiting.detail() == "permission: Bash"
+        assert set_record(dir, .Running, claude, in_pane("%3", 7, .None), 120)?.request.is_none()
+
+        assert local_agents(dir, live(7, "%3", "api"), 130)?[0].tmux_session == Option.Some("api")
+        assert local_agents(dir, live(8, "%3", "main"), 130)?[0].state is .Gone
+        assert local_agents(dir, .Unknown, 130)?[0].state is .Running
+
+        let next = claude.clone()
+        next.session_id = .Some("s2")
+        let fresh = set_record(dir, .Running, next, in_pane("%3", 7, .None), 140)?
+        assert fresh.task.is_none() && fresh.tmux_session.is_none()
+        let restarted = set_record(dir, .Idle, Report {}, in_pane("%3", 8, .Some("other")), 150)?
+        assert restarted.session_id.is_none()
+    }
+}
+
+test "gone panes are kept a day, and silent sessions a week" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-agents")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let dir = scratch.join("agents")?
+        let codex = Report { agent: .Some("codex") }
+        let _ = set_record(dir, .Running, codex, in_pane("%1", 7, .None), 1_000)?
+        let _ = set_record(dir, .Done, codex, in_pane("%2", 7, .None), 1_000)?
+        let _ = set_record(dir, .Idle, Report { agent: .Some("codex"), session_id: .Some("outside") }, Seat {}, 1_000)?
+        let states: Vec<str> = ["${r.key} ${r.state.label()}" for r in local_agents(dir, live(7, "%1", "main"), 2_000)?]
+        states.sort()
+        assert states == ["pane-1 ● running", "pane-2 ◦ gone", "session-codex@outside · idle"]
+        assert local_agents(dir, .NoServer, 1_000 + 86_400)?.len() == 3
+        assert local_agents(dir, .NoServer, 1_001 + 86_400)?.len() == 1
+        assert !std.sys.Fs.exists(std.path.join(dir, "pane-2.json"))?
+        assert local_agents(dir, .Unknown, 1_000 + 604_800)?.len() == 1
+        assert local_agents(dir, .Unknown, 1_001 + 604_800)?.is_empty()
+        assert (try set_record(dir, .Done, Report {}, Seat {}, 1)) is .Err(.Failed(_))
+        assert (try clear_record(dir, .None, .None, .None)) is .Err(.Failed(_))
+    }
+}
+
+test "a record from a newer fleet is skipped, not misread" {
+    let read = parse_agent_records(r#"[
+        {"version":1,"key":"pane-1","agent":"claude","state":"done","updated_at":1,"later":[1]},
+        {"version":1,"key":"pane-2","agent":"claude","state":"hibernating","updated_at":1},
+        {"version":2,"key":"pane-3","agent":"claude","state":"done","updated_at":1}]"#) ?? []
+    assert [r.key.clone() for r in read] == ["pane-1"]
+    assert parse_agent_records("{}").is_none()
+}
+
+test "a resume command is offered only for a safe id" {
+    let r = (parse_agent_records(WAITING_AGENT) ?? [])[0].clone()
+    assert r.resume() == Option.Some("claude --resume abc")
+    r.agent = "codex"
+    assert r.resume() == Option.Some("codex resume abc")
+    r.session_id = .Some("abc; rm -rf ~")
+    assert r.resume().is_none()
+    r.resume_command = .Some("mine --again")
+    assert r.resume() == Option.Some("mine --again")
+}
+
+test "ages are compact" {
+    for (then, wants) in [(1_000_000u64, "0s"), (999_955, "45s"), (999_280, "12m"), (989_200, "3h"), (800_000, "2d"), (1_000_001, "0s")] {
+        assert age_label(1_000_000, then) == wants
+    }
+}

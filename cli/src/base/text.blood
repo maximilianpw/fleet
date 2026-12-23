@@ -1,0 +1,112 @@
+/// Small text helpers, and the ones that make text from other machines safe to print.
+namespace fleet
+
+/// Rejects signs and whitespace, which a general number parser may accept.
+pub fn is_decimal(text: str) -> bool {
+    !text.is_empty() && text.find_byte_from(0, { b => !std.text.is_ascii_digit(b) }).is_none()
+}
+
+pub fn parse_decimal(text: str) -> Option<u64> {
+    if !is_decimal(text) { return .None }
+    (try std.text.parse_u64(text)).ok()
+}
+
+pub fn split_once(text: str, sep: str) -> Option<(str, str)> {
+    let at = text.find(sep) ?? return .None
+    .Some((text[..at].clone(), text[at + sep.len()..].clone()))
+}
+
+pub fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
+
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+pub fn has_control(text: str) -> bool {
+    for c in text.chars() { if is_control(c) { return true } }
+    false
+}
+
+pub fn has_control_or_space(text: str) -> bool {
+    for c in text.chars() { if is_control(c) || is_space(c) { return true } }
+    false
+}
+
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if is_space(c) {
+            if !word.is_empty() { out.push(std.mem.take(mut word)) }
+        } else {
+            std.text.push_scalar(mut word, c)
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// Names, states and versions arrive from other machines and may carry terminal escapes.
+pub fn printable(text: str) -> str { mask_control(text, false) }
+
+pub fn printable_lines(text: str) -> str { mask_control(text, true) }
+
+priv fn mask_control(text: str, keep_newlines: bool) -> str {
+    let out = ""
+    for c in text.chars() {
+        std.text.push_scalar(mut out, if is_control(c) && !(keep_newlines && c == '\n') { '?' } else { c })
+    }
+    out
+}
+
+pub fn pad(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, text, width, std.text.Char(32))
+    out
+}
+
+pub fn take_chars(text: str, limit: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == limit { break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out
+}
+
+pub fn made_of(text: str, extra: str) -> bool {
+    if text.is_empty() { return false }
+    text.find_byte_from(0, { b => !std.text.is_ascii_alnum(b) && !contains_byte(extra, b) }).is_none()
+}
+
+priv fn contains_byte(text: str, b: u8) -> bool {
+    text.find_byte_from(0, { x => x == b }).is_some()
+}
+
+pub fn sorted_keys<V>(m: Map<str, V>) -> Vec<str> {
+    let keys = m.keys()
+    keys.sort()
+    keys
+}
+
+pub fn non_empty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => if text.is_empty() { .None } else { .Some(text.clone()) },
+        .None => .None,
+    }
+}
+
+pub fn rsplit_once(text: str, sep: str) -> Option<(str, str)> {
+    let i = (try std.text.rfind(text, sep)).ok() ?? return .None
+    .Some((text[..i].clone(), text[i + sep.len()..].clone()))
+}
+
+pub fn after_prefix(text: str, prefix: str) -> str {
+    let rest = std.text.strip_prefix(text, prefix) ?? text
+    rest.trim()
+}
+
+pub fn file_name(path: str) -> str { (rsplit_once(path, "/") ?? ("", path.clone())).1 }

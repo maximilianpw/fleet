@@ -1,0 +1,468 @@
+/// `fleet repos` against real checkouts. Remote hosts are this machine under another name.
+namespace fleet
+
+shareable service Contacted { fn ssh() -> u64; }
+
+/// Real processes with a scratch HOME. `ssh` runs its script here, through `sh`, and Tailscale
+/// answers what `$home/tailscale.json` says. Programs in `$home/bin` win over installed ones.
+layer Exec.Scratch(move home: str): Exec, Contacted needs { Exec, std.sys.Fs } {
+    let dialled: Shared<Mutex<u64>> = Shared.new_mutex(0)
+    fn run(call: Call) -> Reply fails { std.sys.IoError } {
+        let argv = call.argv.clone()
+        if argv[0] == "tailscale" { return said(0, (try std.sys.Fs.read_text("$home/tailscale.json")).ok() ?? "{}", "") }
+        if argv[0] == "ssh" {
+            Shared.with_mutex(dialled) { mut n => n += 1 }
+            argv = ["sh", "-c", argv[argv.len() - 1].clone()]
+        }
+        let env: Vec<str> = ["HOME=$home", "PATH=$home/bin:${(try std.sys.Fs.read_text("$home/path")).ok() ?? ""}", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_AUTHOR_NAME=Dev", "GIT_AUTHOR_EMAIL=dev@example.test", "GIT_COMMITTER_NAME=Dev", "GIT_COMMITTER_EMAIL=dev@example.test"]
+        env.append_cloned(call.env)
+        Exec.run(Call { argv, env, timeout: call.timeout, grace: call.grace, group: call.group })?
+    }
+    fn relay(from: Vec<str>, to: Vec<str>, limit: std.time.Duration) -> Relayed fails { std.sys.IoError } { Exec.relay(from, to, limit)? }
+    fn ssh() -> u64 { Shared.with_mutex(dialled) { n => n } }
+}
+
+const OLD: str = "https://forge.example.test/old/app.git"
+const NEW: str = "git@forge.example.test:new/app.git"
+
+/// Runs a setup step in the scratch home; it must succeed.
+fn at_home(script: str) needs { Exec, std.test.Asserts } fails { std.sys.IoError } {
+    let reply = Exec.run(Call { argv: ["sh", "-c", "set -e; cd; $script"] })?
+    std.test.assert_eq(script, "${reply.code} ${reply.stderr}", "0 ")
+}
+
+/// Makes `~/PATH`, one commit, with `origin` at URL and an up-to-date cached upstream.
+fn make_checkout(path: str, url: str) needs { Exec, std.test.Asserts } fails { std.sys.IoError } {
+    at_home("mkdir -p '$path'; cd '$path'; git init -q -b main; git commit -q -m '$path' --allow-empty; git remote add origin '$url'; git update-ref refs/remotes/origin/main HEAD; git branch -q --set-upstream-to=origin/main")?
+}
+
+/// `fleet ARGS`, which must succeed quietly and print nothing that was marked secret.
+fn told(args: Vec<str>) -> str
+    needs { Exec, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Net, std.sys.Signals, std.tasks.Tasks, std.os.Libc, std.test.Asserts }
+    fails { std.Malformed } {
+    let got = fleet(args)?
+    std.test.assert_eq(std.text.join(args, " "), "${got.code} ${got.err}", "0 ")
+    std.test.assert_eq("leaks", got.out.contains("secret"), false)
+    got.out
+}
+
+fn with_roots(laptop: str, workbox: str) -> str {
+    THREE_HOSTS
+        .replace("[hosts.laptop]", "[hosts.laptop]\nrepo_roots = [$laptop]")
+        .replace("[hosts.workbox]", "[hosts.workbox]\nrepo_roots = [$workbox]")
+}
+
+test "divergence and changes are read from the cache, running nothing the repository configures" {
+    provide { RealBench, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-repos")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/path", std.sys.Env.var("PATH") ?? "")?
+        provide { Exec.Scratch(home.clone()), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("FLEET_CONFIG", "$home/fleet.toml")])?) } {
+            std.sys.write_text("$home/fleet.toml", with_roots("'~/src'", ""))?
+            at_home("mkdir -p src/app; cd src/app; git init -q -b main; echo base >file; git add file; git commit -q -m base; git remote add origin https://user:secret@example.test/old/app; git checkout -q -b other; git commit -q --allow-empty -m cached; git update-ref refs/remotes/origin/main HEAD; git checkout -q main; git branch -q --set-upstream-to=origin/main; git commit -q --allow-empty -m local; git config core.fsmonitor 'touch ran-monitor'; git config filter.test.clean 'touch ran-filter; cat'; echo edited >file; echo x >'secret # branch.head trick'; cp .git/index ~/index; cp .git/config ~/config")?
+            let json = told(["repos", "--json"])?
+            let row = "hosts.0.checkouts.0"
+            assert at(json, "remote_verified") == "false"
+            assert at(json, "$row.branch") == "\"main\""
+            assert at(json, "$row.upstream.state") == "\"cached\""
+            assert at(json, "$row.upstream.name") == "\"origin/main\""
+            assert at(json, "$row.upstream.ahead") == "1"
+            assert at(json, "$row.upstream.behind") == "1"
+            assert at(json, "$row.head") != at(json, "$row.upstream.commit")
+            assert at(json, "$row.origin") == "\"unsupported\""
+            assert at(json, "$row.dirty") == "true"
+            assert at(json, "$row.untracked") == "true"
+            let text = told(["repos", "status"])?
+            assert text.contains("cached refs only; remotes not verified")
+            assert text.contains("main  ahead 1 behind 1  dirty, untracked")
+            assert text.contains("no repo_roots configured")
+
+            at_home("cd src/app; echo 'file filter=test' >.gitattributes")?
+            let filtered = told(["repos", "laptop", "--json"])?
+            assert at(filtered, "$row.dirty") == "null"
+            assert at(filtered, "$row.unverified_reason") == "\"filters\""
+            at_home("cd src/app; cmp .git/index ~/index; cmp .git/config ~/config; test ! -e .git/FETCH_HEAD; test ! -e ran-monitor; test ! -e ran-filter; git update-ref -d refs/remotes/origin/main")?
+            assert at(told(["repos", "laptop", "--json"])?, "$row.upstream.state") == "\"missing\""
+            assert Contacted.ssh() == 0
+        }
+    }
+}
+
+test "roots are taken literally, links are not followed, and missing ones are named" {
+    provide { RealBench, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-repos")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/path", std.sys.Env.var("PATH") ?? "")?
+        provide { Exec.Scratch(home.clone()), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("FLEET_CONFIG", "$home/fleet.toml")])?) } {
+            std.sys.write_text("$home/fleet.toml", THREE_HOSTS)?
+            let src = "it's $$(touch injected)"
+            let quoted = sh_quote(src)
+            at_home("mkdir $quoted; cd $quoted; git init -q -b main app; git -C app commit -q -m initial --allow-empty; git -C app worktree add -q --detach ../linked; git init -q -b new fresh; echo x >fresh/note; mkdir nested; git init -q nested/ignored; ln -s nested/ignored alias; ln -s \"$$PWD\" ~/link")?
+            let args: Vec<str> = ["repos", "status", "dev", "workbox", "--where", "!local", "--root", "~/$src/", "--root", "~/$src/app", "--root", "~/link/nested", "--root", "~/absent"]
+            let text = told(args)?
+            args.push("--json")
+            let json = told(args)?
+            assert at(json, "hosts.1") == ""
+            assert at(json, "hosts.0.host") == "\"workbox\""
+            assert at(json, "hosts.0.checkouts.3") == ""
+            assert at(json, "hosts.0.checkouts.0.upstream.state") == "\"none\""
+            assert at(json, "hosts.0.checkouts.0.dirty") == "false"
+            assert at(json, "hosts.0.checkouts.1.unborn") == "true"
+            assert at(json, "hosts.0.checkouts.1.untracked") == "true"
+            assert at(json, "hosts.0.checkouts.2.branch") == "null"
+            assert at(json, "hosts.0.unavailable_roots.1") != ""
+            assert at(json, "hosts.0.unavailable_roots.2") == ""
+            assert text.contains("detached HEAD  clean")
+            assert text.contains("new (unborn)  no upstream  untracked")
+            at_home("test ! -e injected; test ! -e $quoted/injected")?
+        }
+    }
+}
+
+test "a search that finds too much says so, and broken git shows none of its output" {
+    provide { RealBench, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-repos")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/path", std.sys.Env.var("PATH") ?? "")?
+        provide { Exec.Scratch(home.clone()), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("FLEET_CONFIG", "$home/fleet.toml")])?) } {
+            std.sys.write_text("$home/fleet.toml", THREE_HOSTS)?
+            at_home("mkdir -p src/.git other/.git bin; cd src; i=0; while [ $$i -lt 256 ]; do mkdir $$i; i=$$((i+1)); done; printf '#!/bin/sh\necho secret >&2\necho secret\nexit 2\n' >~/bin/git; chmod +x ~/bin/git")?
+            let json = told(["repos", "laptop", "--root", "~/src", "--root", "~/other", "--json"])?
+            assert at(json, "hosts.0.truncated") == "true"
+            assert at(json, "hosts.0.truncated_roots.1") == ""
+            assert at(json, "hosts.0.checkouts.0.path").ends_with("/other\"")
+            assert at(json, "hosts.0.checkouts.0.status") == "\"error\""
+            let text = told(["repos", "laptop", "--root", "~/src", "--root", "~/other"])?
+            assert text.contains("Git status unavailable")
+            assert text.contains("truncated")
+        }
+    }
+}
+
+test "compare groups by origin, however it is written, and by commit" {
+    provide { RealBench, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-repos")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/path", std.sys.Env.var("PATH") ?? "")?
+        provide { Exec.Scratch(home.clone()), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("FLEET_CONFIG", "$home/fleet.toml")])?) } {
+            std.sys.write_text("$home/fleet.toml", with_roots("'~/local'", "'~/remote'"))?
+            make_checkout("local/app", OLD)?
+            make_checkout("remote/different-name", "git@FORGE.example.test:old/app")?
+            make_checkout("remote/app", "ssh://git@forge.example.test/other/app.git")?
+            make_checkout("remote/no-id", "https://secret@forge.example.test/old/app.git")?
+            let json = told(["repos", "compare", "--json"])?
+            assert at(json, "groups.2") == ""
+            assert at(json, "groups.0.origin") == "\"forge.example.test/old/app\""
+            assert at(json, "groups.0.comparison") == "\"different_heads\""
+            assert at(json, "groups.0.members.1.host") == "\"workbox\""
+            assert at(json, "groups.1.comparison") == "\"single\""
+            assert at(json, "hosts.0.checkouts.0.upstream.commit") == at(json, "hosts.0.checkouts.0.head")
+            let text = told(["repos", "compare"])?
+            assert text.contains("different heads")
+            assert text.contains("origin: unsupported")
+            at_home("cd local/app; git worktree add -q --detach ../linked")?
+            assert at(told(["repos", "compare", "laptop", "--json"])?, "groups.0.comparison") == "\"same_head\""
+        }
+    }
+}
+
+test "a submodule's changes are unknown, not clean" {
+    provide { RealBench, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-repos")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/path", std.sys.Env.var("PATH") ?? "")?
+        provide { Exec.Scratch(home.clone()), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("FLEET_CONFIG", "$home/fleet.toml")])?) } {
+            std.sys.write_text("$home/fleet.toml", THREE_HOSTS)?
+            make_checkout("src/app", OLD)?
+            make_checkout("src/app/sub", NEW)?
+            at_home("cd src/app; git add sub 2>/dev/null; git commit -q -m submodule; echo x >sub/note")?
+            let json = told(["repos", "laptop", "--root", "~/src", "--json"])?
+            assert at(json, "hosts.0.checkouts.0.unverified_reason") == "\"submodules\""
+            assert at(json, "hosts.0.checkouts.0.dirty") == "null"
+        }
+    }
+}
+
+test "verifying contacts one named origin, with git's own configuration shut out" {
+    provide { RealBench, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-repos")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/path", std.sys.Env.var("PATH") ?? "")?
+        provide { Exec.Scratch(home.clone()), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("FLEET_CONFIG", "$home/fleet.toml")])?) } {
+            std.sys.write_text("$home/fleet.toml", THREE_HOSTS)?
+            make_checkout("src/app", OLD)?
+            make_checkout("src/app/child", NEW)?
+            at_home("mkdir bin; real=$$(command -v git); cat >bin/git <<EOF\n#!/bin/sh\nfor arg do if [ \"\\$$arg\" = ls-remote ]; then\necho \"\\$$PWD \\$$GIT_TERMINAL_PROMPT \\$$GIT_CONFIG_GLOBAL \\$$GIT_ALLOW_PROTOCOL \\$$GIT_SSH_COMMAND \\$$*\" >>$home/verify.log\necho secret; echo secret >&2\ncase \"\\$$*\" in *old/app*) exit 128 ;; *) exit 0 ;; esac\nfi; done\n[ \"\\$$GIT_ALLOW_PROTOCOL\" = '' ] || exit 99\nexec $$real \"\\$$@\"\nEOF\nchmod +x bin/git")?
+            let look: Vec<str> = ["repos", "doctor", "dev", "--checkout", "~/src/app"]
+            assert told(look)?.contains("origin: forge.example.test/old/app")
+            at_home("test ! -e verify.log")?
+            look.append_cloned(["--verify-remotes", "--json"])
+            let failed = told(look)?
+            assert at(failed, "hosts.0.checkouts.1") == ""
+            assert at(failed, "hosts.0.checkouts.0.verification") == "\"failed\""
+            assert at(failed, "remote_verified") == "false"
+            assert at(failed, "findings.0.issue") == "\"origin_check_failed\""
+            at_home("git -C src/app remote set-url origin $NEW")?
+            let reached = told(look)?
+            assert at(reached, "remote_verified") == "true"
+            assert at(reached, "hosts.0.checkouts.0.verification") == "\"reachable\""
+            for url in ["https://secret@example.test/app", "ext::secret", "file:///secret", "https://example.test/x?token=secret", "ssh://secret@host/app"] {
+                at_home("git -C src/app config remote.origin.url '$url'")?
+                assert at(told(look)?, "hosts.0.checkouts.0.verification") == "\"skipped\""
+            }
+            let log = std.sys.Fs.read_text("$home/verify.log")?
+            assert log.lines().len() == 2
+            for call in log.lines() {
+                assert call.starts_with("/ 0 /dev/null https:ssh ")
+                for part in ["ForwardAgent=no", "StrictHostKeyChecking=yes", "http.followRedirects=false ls-remote --"] { assert call.contains(part) }
+            }
+            at_home("test ! -e src/app/.git/FETCH_HEAD")?
+        }
+    }
+}
+
+test "a repair is a preview until asked, and only from the address it was told" {
+    provide { RealBench, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-repos")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/path", std.sys.Env.var("PATH") ?? "")?
+        provide { Exec.Scratch(home.clone()), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("FLEET_CONFIG", "$home/fleet.toml")])?) } {
+            std.sys.write_text("$home/fleet.toml", THREE_HOSTS)?
+            make_checkout("my app", OLD)?
+            let config = "$home/my app/.git/config"
+            let before = std.sys.Fs.read_text(config)?
+            let fix: Vec<str> = ["repos", "fix", "~/my app", "--from", OLD, "--to", NEW, "--json"]
+            let preview = told(fix)?
+            assert at(preview, "applied") == "false"
+            assert at(preview, "after") == "\"forge.example.test/new/app\""
+            assert std.sys.Fs.read_text(config)? == before
+            fix.push("--apply")
+            at_home("echo other >'my app/.git/config.lock'")?
+            assert fleet(fix)?.code == 2
+            at_home("test \"$$(cat 'my app/.git/config.lock')\" = other; mv 'my app/.git/config.lock' ~/taken-lock")?
+            for bad in ["https://secret@example.test/other", "ext::secret"] {
+                let refused = fleet(["repos", "fix", "~/my app", "--from", OLD, "--to", bad.clone(), "--apply"])?
+                assert refused.code == 2
+                assert !refused.err.contains("secret")
+            }
+            assert std.sys.Fs.read_text(config)? == before
+            assert at(told(fix)?, "applied") == "true"
+            assert std.sys.Fs.read_text(config)? == before.replace(OLD, NEW)
+            assert fleet(fix)?.code == 2
+            at_home("cd 'my app'; test ! -e .git/config.lock; git config --add remote.origin.url $OLD")?
+            assert fleet(fix)?.code == 2
+            at_home("cd 'my app'; git config --replace-all remote.origin.url $OLD; git config remote.origin.pushurl https://secret@example.test/app")?
+            assert fleet(fix)?.code == 2
+            at_home("cd 'my app'; git config --unset remote.origin.pushurl; git worktree add -q --detach ../linked")?
+            assert fleet(fix)?.code == 2
+            assert Contacted.ssh() == 0
+        }
+    }
+}
+
+test "a project is named only when one repository answers to it" {
+    provide { RealBench, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-repos")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/path", std.sys.Env.var("PATH") ?? "")?
+        provide { Exec.Scratch(home.clone()), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("FLEET_CONFIG", "$home/fleet.toml")])?) } {
+            let did = "tangled.org/did:plc:abcdefghijklmnopqrstuvwx/app"
+            let github = "github.com/team/app"
+            let toml = with_roots("'~/src'", "'~/remote'")
+            std.sys.write_text("$home/fleet.toml", toml)?
+            make_checkout("src/local", "https://$did.git")?
+            make_checkout("remote/work", "git@tangled.org:did:plc:abcdefghijklmnopqrstuvwx/app.git")?
+            make_checkout("remote/fork", "https://$github.git")?
+            let unclear = fleet(["repos", "diff", "app", "--files"])?
+            assert unclear.code == 2
+            assert unclear.out == ""
+            for part in ["ambiguous", did.clone(), github.clone()] { assert unclear.err.contains(part) }
+            assert at(told(["repos", "inspect", did.clone(), "--json"])?, "matched_checkouts") == "2"
+            std.sys.write_text("$home/fleet.toml", "$toml\n[repo_aliases]\n'$github' = '$did'\n")?
+            let merged = told(["repos", "inspect", "app", "--json"])?
+            assert at(merged, "matched_checkouts") == "3"
+            assert at(merged, "repository") == "\"$did\""
+            assert merged.contains("\"matched_via\": \"alias\"")
+            assert at(told(["repos", "compare", "--json"])?, "groups.1") == ""
+            for mapping in ["'$did' = '$github'\n'$github' = 'other.example/team/app'", "'$did' = '$did'", "'tangled.org/did:plc:short/app' = '$did'", "'secret@example.test/foo' = '$did'"] {
+                std.sys.write_text("$home/fleet.toml", "$toml\n[repo_aliases]\n$mapping\n")?
+                let refused = fleet(["config", "validate"])?
+                assert refused.code == 2
+                assert !refused.err.contains("secret")
+            }
+        }
+    }
+}
+
+test "file names are sent only when asked for, whole, and up to a limit" {
+    provide { RealBench, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-repos")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/path", std.sys.Env.var("PATH") ?? "")?
+        provide { Exec.Scratch(home.clone()), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("FLEET_CONFIG", "$home/fleet.toml")])?) } {
+            std.sys.write_text("$home/fleet.toml", with_roots("'~/src'", ""))?
+            make_checkout("src/app", OLD)?
+            at_home("cd src/app; echo first >before; git add before; git commit -q -m 'secret subject'; git mv before 'file with space'; echo again >'file with space'; for n in ./-flag '  leading' 'exit 0' 'quote\"' 'café' 'a\\b' \"$$(printf 'tab\\there')\" \"$$(printf 'line\\nbreak')\" \"$$(printf 'esc\\033[2J')\"; do echo 'secret content' >\"$$n\"; done; git config diff.external 'touch ran-driver'; git config core.fsmonitor 'touch ran-monitor'; git config diff.test.textconv 'touch ran-textconv'; echo '* diff=test' >.git/info/attributes")?
+            let look: Vec<str> = ["repos", "diff", "app", "--host", "laptop", "--json"]
+            let changes = "hosts.0.checkouts.0.details.changes"
+            let counts = told(look)?
+            assert at(counts, "$changes.staged") == "2"
+            assert at(counts, "$changes.unstaged") == "1"
+            assert at(counts, "$changes.untracked") == "9"
+            assert at(counts, "$changes.files") == ""
+            assert !counts.contains("file with space")
+            look.push("--files")
+            let files = told(look)?
+            for name in ["-flag", "  leading", "exit 0", "tab\there", "quote\"", "line\nbreak", "esc\x1b[2J", "café", "a\\b", "file with space"] {
+                assert at(files, "$changes.files").contains("\"path\":${std.json.encode(name)}")
+            }
+            assert at(files, "$changes.files").contains("\"xy\":\"AM\"")
+            assert !told(["repos", "diff", "app", "--host", "laptop", "--files"])?.contains("\x1b")
+            at_home("cd src/app; i=0; while [ $$i -lt 510 ]; do : >extra-$$i; i=$$((i+1)); done")?
+            let many = told(look)?
+            assert at(many, "$changes.untracked") == "519"
+            assert at(many, "$changes.truncated") == "true"
+            assert at(many, "$changes.files.127") != ""
+            assert at(many, "$changes.files.128") == ""
+            at_home("cd src/app; git config filter.risky.process 'touch ran-process'; git config filter.risky.clean 'touch ran-filter; cat'; echo '* diff=test filter=risky' >.git/info/attributes")?
+            let unknown = told(look)?
+            assert at(unknown, changes) == "null"
+            assert at(unknown, "risks").contains("\"changes_unknown\"")
+            at_home("cd src/app; for f in driver textconv monitor filter process; do test ! -e ran-$$f; done")?
+        }
+    }
+}
+
+test "inspect ties an agent to the checkout it works in, and to no other" {
+    provide { RealBench, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-repos")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/path", std.sys.Env.var("PATH") ?? "")?
+        provide { Exec.Scratch(home.clone()), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("FLEET_CONFIG", "$home/fleet.toml")])?) } {
+            std.sys.write_text("$home/fleet.toml", with_roots("'~/src'", ""))?
+            make_checkout("src/app", OLD)?
+            at_home("cd src/app; git branch -q unpublished; echo secret >stash-me; git add stash-me; git stash push -q -m 'secret stash'; git worktree add -q --detach ../linked; mkdir .git/worktrees/linked/rebase-merge")?
+            for (agent, id, path) in [("pi", "secret-0", "src/app/subdir"), ("secret", "secret-1", "src/app-other")] {
+                assert fleet(["hook", "set", "--state", "running", "--agent", agent.clone(), "--session-id", id.clone(), "--task", "secret", "--cwd", "$home/$path"])?.code == 0
+            }
+            let json = told(["repos", "inspect", "app", "--json"])?
+            let first = "hosts.0.checkouts.0.details.inspection"
+            let linked = "hosts.0.checkouts.1.details.inspection"
+            assert at(json, "$first.reported_agents.0.agent") == "\"pi\""
+            assert at(json, "$first.reported_agents.1") == ""
+            assert at(json, "$first.operations") == "[]"
+            assert at(json, "$first.branches.1") != ""
+            assert at(json, "$linked.operations") == "[\"rebase-merge\"]"
+            assert at(json, "$linked.reported_agents") == "[]"
+            assert at(json, "$linked.repository_stashes") == "1"
+            assert at(json, "inventory_complete") == "false"
+            assert at(json, "risks").contains("\"agent_reported_busy\"")
+            assert at(json, "next_actions.0.argv") == r#"["fleet","repos","diff","forge.example.test/old/app","--host","laptop","--json"]"#
+            at_home("echo secret >'src/app/same file'; echo secret >'src/linked/same file'")?
+            assert at(told(["repos", "diff", "app", "--files", "--json"])?, "possible_overlaps") == "[\"same file\"]"
+        }
+    }
+}
+
+test "the short view hides what is fine, and JSON never does" {
+    provide { RealBench, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("fleet-repos")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/path", std.sys.Env.var("PATH") ?? "")?
+        provide { Exec.Scratch(home.clone()), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("FLEET_CONFIG", "$home/fleet.toml")])?) } {
+            std.sys.write_text("$home/fleet.toml", THREE_HOSTS)?
+            std.sys.write_text("$home/tailscale.json", r#"{"Peer":{"a":{"HostName":"workbox","Online":false},"b":{"HostName":"old-studio","Online":false}}}"#)?
+            make_checkout("src/app", OLD)?
+            let short = told(["repos", "--root", "~/src"])?
+            assert short.contains("1 clean checkout")
+            assert short.contains("offline")
+            assert told(["repos", "--root", "~/src", "--all"])?.contains("ahead 0 behind 0")
+            assert told(["repos", "--root", "~/src", "--json"])? == told(["repos", "--root", "~/src", "--all", "--json"])?
+            let json = told(["repos", "inspect", "app", "--root", "~/src", "--json"])?
+            assert json.contains("\"state\": \"offline\"")
+            assert at(json, "inventory_complete") == "false"
+            assert Contacted.ssh() == 0
+        }
+    }
+}
+
+/// The state of workbox after its probe answers `reply`.
+fn state_after(reply: Reply, net: str) -> World {
+    let w = World {}
+    w.on(["tailscale"], said(0, net, ""))
+    w.on(["workbox", "fleet-repos"], reply)
+    w
+}
+
+test "a probe that failed is not an empty answer, and its output stays out" {
+    let ask: Vec<str> = ["repos", "workbox", "--root", "~/src", "--json"]
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(World {}) } {
+        three_hosts()?
+        Script.become(state_after(said(0, "", ""), r#"{"Peer":{"a":{"HostName":"workbox","Online":false}}}"#))
+        assert at(told(ask)?, "hosts.0.state") == "\"offline\""
+        assert count_calls("ssh ") == 0
+        for (code, out, err, state) in [
+            (255u8, "secret", "", "unreachable"),
+            (255u8, "", "Permission denied: secret", "auth"),
+            (0u8, "", "", "probe_failed"),
+            (0u8, "secret\n", "", "probe_failed"),
+            (0u8, "fleet-repos\nunavailable https://secret@example.test/app\nend\n", "", "probe_failed"),
+            (0u8, "fleet-repos\npath /app\nmain 0 0 0 none\n", "", "probe_failed"),
+            (0u8, "fleet-repos\npath /app\nsecret\nend\n", "", "probe_failed"),
+            (0u8, "no_git\n", "", "no_git"),
+        ] {
+            Script.become(state_after(said(code, out, err), "{}"))
+            std.test.assert_eq(out, at(told(ask)?, "hosts.0.state"), "\"$state\"")
+        }
+        Script.become(state_after(said(0, "fleet-repos\nend\n", ""), "{}"))
+        assert told(["repos", "workbox", "--root", "~/src"])?.contains("No checkouts found")
+        for option in ["BatchMode=yes", "ForwardAgent=no"] { assert count_calls(option) == 1 }
+    }
+}
+
+test "a root that is not a plain path is refused before any host is asked, and not repeated" {
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(World {}) } {
+        three_hosts()?
+        for path in ["/", "~", "relative", "~/../secret", "/a/./b", "~/a\\b", "~/secret\n", "https://secret@example.test"] {
+            let got = fleet(["repos", "--root", path.clone()])?
+            std.test.assert_eq(path, got.code, 2)
+            assert !got.err.contains("secret")
+        }
+        std.sys.write_text("/fleet.toml", with_roots("'~/../secret'", ""))?
+        let got = fleet(["config", "validate"])?
+        assert got.code == 2
+        assert got.err.contains("repo_roots")
+        assert !got.err.contains("secret")
+        assert Seen.calls().is_empty()
+    }
+}
+
+test "verification asks for exactly one host and one checkout" {
+    provide { Bench, std.sys.Env.Fixed(home_env([])?), Exec.World(World {}) } {
+        three_hosts()?
+        assert fleet(["repos", "doctor", "--verify-remotes", "dev"])?.code == 2
+        assert fleet(["repos", "doctor", "--verify-remotes", "--checkout", "~/app"])?.code == 2
+        assert fleet(["repos", "doctor", "--verify-remotes", "dev", "laptop", "--checkout", "~/app"])?.code == 2
+        assert fleet(["repos", "doctor", "--verify-remotes", "dev", "--checkout", "~/app", "--root", "~/src"])?.code == 2
+        assert Seen.calls().is_empty()
+    }
+}
+
+test "a scan cut off by the deadline keeps what it finished" {
+    let cut = read_scan(Reply { code: 124, stdout: "fleet-repos\npath /a\nmain (initial) 0 0 ok - - - - absent not_checked\npath /b\npartial", stderr: "secret", timed_out: true }, false)
+    let rows: Vec<str> = if cut is .Scanned(found) { [if x.git is .Error(why) { why.clone() } else { "ok" } for x in found.checkouts] } else { [] }
+    assert cut is .Scanned(ScanFound { timed_out: true, .. })
+    assert rows == ["ok", "timeout"]
+}

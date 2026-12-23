@@ -19,7 +19,8 @@
     forEachSystem = f: lib.genAttrs systems (system: f system);
     pkgsFor = system: nixpkgs.legacyPackages.${system};
 
-    mkFleet = pkgs: pkgs.callPackage ./nix/packages/fleet.nix {};
+    mkBlood = pkgs: pkgs.callPackage ./nix/packages/blood.nix {};
+    mkFleet = pkgs: pkgs.callPackage ./nix/packages/fleet.nix {blood = mkBlood pkgs;};
     mkCliproxyUi = pkgs:
       pkgs.callPackage ./nix/packages/cliproxy-ui.nix {
         sourceRevision = self.shortRev or self.dirtyShortRev or null;
@@ -156,10 +157,9 @@
 
     mkFleetCheck = pkgs: fleet:
       pkgs.runCommand "fleet" {
-        nativeBuildInputs = [fleet pkgs.rustc];
+        nativeBuildInputs = [fleet];
       } ''
         set -eu
-        test "$(rustc --version | cut -d ' ' -f2)" = 1.95.0
         export HOME="$TMPDIR/empty-home"
         mkdir -p "$HOME"
         unset FLEET_CONFIG XDG_CONFIG_HOME || true
@@ -349,6 +349,7 @@
   in {
     packages = forEachSystem (system:
       {
+        blood = mkBlood (pkgsFor system);
         fleet = mkFleet (pkgsFor system);
         cliproxy-ui = mkCliproxyUi (pkgsFor system);
         cliproxy-quota = mkCliproxyQuota (pkgsFor system);
@@ -412,16 +413,14 @@
       default = pkgs.mkShell {
         packages =
           [
-            pkgs.rustc
-            pkgs.cargo
-            pkgs.clippy
-            pkgs.rustfmt
+            (mkBlood pkgs)
             pkgs.alejandra
             pkgs.bun
             pkgs.openssh
             pkgs.tmux
             pkgs.lsof
             pkgs.fish
+            pkgs.git
           ]
           ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.procps];
       };

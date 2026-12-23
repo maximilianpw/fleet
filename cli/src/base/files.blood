@@ -1,0 +1,21 @@
+/// The home directory, and files only this user may read.
+namespace fleet
+
+pub fn home_dir() -> str needs { std.sys.Env } fails { Error } {
+    std.sys.Env.var_non_empty("HOME") ?? fail Error.Invalid("fleet: HOME is not set; cannot locate configuration")
+}
+
+/// Follows symlinks: a Home Manager config is a link into the Nix store.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+pub fn make_private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(dir) ?? "/"
+    std.sys.Fs.make_dir_all(parent)?
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch { std.sys.IoError { kind: .Exists, .. } => (), _ => ? }
+    let fd = std.sys.Fs.open(dir, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700)?
+}

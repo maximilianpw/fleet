@@ -1,0 +1,39 @@
+/// The three ways a command can end early, and the exit code of each. `main` prints the message
+/// and exits with the code; nothing else in Fleet does either.
+namespace fleet
+
+@derive(Eq)
+pub enum Error {
+    /// The request or the configuration is wrong. Nothing ran. Exit 2.
+    Invalid { message: str }
+    /// The request was fine and the work did not succeed. Exit 1.
+    Failed { message: str }
+    /// A status with its own meaning. An empty message prints nothing.
+    Status { code: u8, message: str }
+}
+
+pub fn Error.exit_code(e: Error) -> u8 {
+    match e {
+        .Invalid(_) => 2,
+        .Failed(_) => 1,
+        .Status { code, .. } => code,
+    }
+}
+
+pub fn Error.message(e: Error) -> view str {
+    match e {
+        .Invalid(message) => message,
+        .Failed(message) => message,
+        .Status { message, .. } => message,
+    }
+}
+
+impl Show for Error {
+    fn show(x: Self, mut s: str) { s.push(x.message()) }
+}
+
+pub fn quiet_exit(code: u8) -> Error { .Status { code, message: "" } }
+
+pub fn io_failed(action: str, e: std.sys.IoError) -> Error {
+    .Failed("fleet: $action: ${e.kind.message()}")
+}

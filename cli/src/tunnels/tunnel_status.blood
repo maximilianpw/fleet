@@ -1,0 +1,43 @@
+/// `fleet tunnel status`.
+namespace fleet
+
+const NO_TUNNELS: str = "No managed tunnels configured on this host."
+
+@derive(std.Json)
+priv struct TunnelRow {
+    local_port: u16
+    host: str
+    remote_host: str
+    remote_port: u16
+    label: str
+    supervisor: str
+    state: str
+    local_listen: str
+}
+
+pub fn tunnel_status(c: Config, json: bool) -> str needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Net } fails { Error } {
+    let at = seating()?
+    if c.supervisor is .Launchd { require_launchctl()? }
+    let rows: Vec<TunnelRow> = []
+    for m in c.mappings {
+        let seen = observe(m, c.supervisor, at.uid)
+        rows.push(TunnelRow {
+            local_port: m.local_port.number()
+            host: m.host.clone()
+            remote_host: m.remote_host.clone()
+            remote_port: m.remote_port.number()
+            label: m.label.clone()
+            supervisor: if c.supervisor is .Launchd { "launchd" } else { "none" }
+            state: seen.job.state.word()
+            local_listen: seen.holder.word()
+        })
+    }
+    if json { return pretty(rows) }
+    let out = "${pad("LOCAL", 8)} ${pad("REMOTE", 28)} ${pad("SUPERVISOR", 12)} ${pad("STATE", 10)} LOCAL_LISTEN\n"
+    for r in rows {
+        out.push("${pad("${r.local_port}", 8)} ${pad("${r.host}:${r.remote_host}:${r.remote_port}", 28)} ${pad(r.supervisor, 12)} ${pad(r.state, 10)} ${r.local_listen}\n")
+    }
+    if rows.is_empty() { out.push("$NO_TUNNELS\n") }
+    else if c.supervisor is .None { out.push("Managed tunnel jobs are installed only on macOS (launchd).\n") }
+    out
+}

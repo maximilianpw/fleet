@@ -1,0 +1,117 @@
+/// What launchd says about a tunnel's job, and who actually holds its port. The two are read
+/// separately and neither stands in for the other.
+namespace fleet
+
+@derive(Copy, Eq)
+pub enum JobState { Running, Stopped, Paused, Unsupervised, Unknown }
+
+pub fn JobState.word(s: JobState) -> str {
+    match s {
+        .Running => "running",
+        .Stopped => "stopped",
+        .Paused => "paused",
+        .Unsupervised => "unsupervised",
+        .Unknown => "unknown",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PortHolder { Tunnel, Other, Nobody, Unknown }
+
+pub fn PortHolder.word(p: PortHolder) -> str {
+    match p {
+        .Tunnel => "owned",
+        .Other => "unrelated",
+        .Nobody => "none",
+        .Unknown => "unknown",
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TunnelJob { pub state: JobState, pub loaded: bool, pub pid: Option<u32> }
+
+@derive(Copy, Eq)
+pub struct Observed { pub job: TunnelJob, pub holder: PortHolder }
+
+@derive(Eq)
+pub struct Seating { pub uid: u32, pub home: str }
+
+pub fn seating() -> Seating needs { std.sys.Env } fails { Error } {
+    Seating { uid: std.os.current_euid() ?? 0, home: home_dir()? }
+}
+
+pub fn job_state(supervisor: Supervisor, uid: u32, label: str) -> TunnelJob needs { Exec } {
+    if supervisor is .None { return TunnelJob { state: .Unsupervised, loaded: false, pid: .None } }
+    let read = read_job(gui_target(uid, label))
+    let disabled = read_disabled(uid, label)
+    let (loaded, fields) = match read {
+        .Loaded(f) => (true, f),
+        .Missing => (false, JobFields { running: false, pid: .None }),
+        .Unknown => return TunnelJob { state: .Unknown, loaded: false, pid: .None },
+    }
+    let state: JobState = match disabled {
+        .None => .Unknown,
+        .Some(true) => .Paused,
+        .Some(false) => if fields.running { .Running } else { .Stopped },
+    }
+    TunnelJob { state, loaded, pid: fields.pid }
+}
+
+pub fn observe(m: Mapping, supervisor: Supervisor, uid: u32) -> Observed needs { Exec, std.sys.Net } {
+    let job = job_state(supervisor, uid, m.label)
+    Observed { job, holder: port_holder(m.local_port, job.pid) }
+}
+
+/// `Tunnel` only when every listener is the job or its direct `ssh` child. A grandchild or any
+/// other process is `Other`, and a check that failed is `Unknown`, never `Nobody`.
+pub fn port_holder(port: Port, job: Option<u32>) -> PortHolder needs { Exec, std.sys.Net } {
+    let call = Call {
+        argv: ["lsof", "-nP", "-a", "-iTCP:$port", "-sTCP:LISTEN", "-t"]
+        timeout: std.time.seconds(3)
+        grace: std.time.seconds(1)
+    }
+    let .Ok(reply) = try Exec.run(call) else { return .Unknown }
+    if reply.timed_out { return .Unknown }
+    let pids: Vec<u32> = []
+    for line in reply.stdout.lines() { if parse_u32(line.trim()) is .Some(pid) { pids.push(pid) } }
+    // lsof cannot see another user's listener, and exits 1 for "none" as well as for "not allowed".
+    if pids.is_empty() { return if accepts(port) { .Other } else { .Nobody } }
+    for pid in pids {
+        if is_job_or_its_ssh(pid, job) != Option.Some(true) { return .Other }
+    }
+    .Tunnel
+}
+
+priv fn accepts(port: Port) -> bool needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.number()), .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn is_job_or_its_ssh(pid: u32, job: Option<u32>) -> Option<bool> needs { Exec } {
+    if job == Option.Some(pid) { return .Some(true) }
+    let reply = (try Exec.run(Call { argv: ["ps", "-p", "$pid", "-o", "ppid=,comm="] })).ok() ?? return .None
+    if !reply.success() { return .None }
+    let w = words(reply.stdout)
+    if w.is_empty() { return .None }
+    let parent = parse_u32(w[0])
+    let command = (w.get_view(1) ?? "").clone()
+    .Some(job.is_some() && parent == job && (command == "ssh" || command.ends_with("/ssh")))
+}
+
+pub fn forward_owner(c: Config, pid: u32, port: u16) -> Owner needs { Exec, std.sys.Env, std.sys.Fs, std.sys.Net } {
+    if c.supervisor is .None { return .Unmanaged }
+    let .Some(i) = c.mappings.find_index({ m => m.local_port.number() == port }) else { return .Unmanaged }
+    let .Ok(at) = try seating() else { return .Unclear }
+    if (try require_launchctl()) is .Err(_) { return .Unclear }
+    let seen = observe(c.mappings[i], c.supervisor, at.uid)
+    if seen.job.state is .Unknown || seen.holder is .Unknown { return .Unclear }
+    if !(seen.job.state is .Running) || seen.job.pid.is_none() { return .Unmanaged }
+    match is_job_or_its_ssh(pid, seen.job.pid) {
+        .Some(true) => .Managed(c.mappings[i].local_port),
+        .Some(false) => .Unmanaged,
+        .None => .Unclear,
+    }
+}

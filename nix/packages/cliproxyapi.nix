@@ -5,7 +5,7 @@
   fetchurl,
   fetchFromGitHub,
 }: let
-  # The fork's go.mod requires 1.26.10; keep Fleet's nixpkgs/Rust pin intact.
+  # The fork's go.mod requires 1.26.10; keep Fleet's nixpkgs pin intact.
   go = go_1_26.overrideAttrs {
     version = "1.26.10";
     src = fetchurl {

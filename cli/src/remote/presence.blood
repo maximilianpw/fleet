@@ -1,0 +1,121 @@
+/// Which hosts are online, according to Tailscale. It is advice: without Tailscale every host is
+/// `Unknown`, and nothing else in Fleet depends on it.
+namespace fleet
+
+@derive(Eq, std.Json)
+@std.Json(tag: "state", rename_all: "snake_case")
+pub enum Presence {
+    @std.Json(rename: "self")
+    This
+    Online { path: NetPath }
+    Offline { last_seen: Option<str> }
+    /// Tailscale answered and lists no such host.
+    NotInTailnet
+    Unknown
+}
+
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum NetPath {
+    Direct
+    Relay { via: str }
+    /// Online without recent traffic, so Tailscale has no path to report.
+    Idle
+}
+
+/// For `--where online`. A host Tailscale does not list may still answer another way, but it is
+/// not online there.
+pub fn Presence.online(p: Presence) -> Option<bool> {
+    match p {
+        .This | .Online(_) => .Some(true),
+        .Offline(_) | .NotInTailnet => .Some(false),
+        .Unknown => .None,
+    }
+}
+
+pub fn Presence.network_label(p: Presence) -> str {
+    match p {
+        .This => "self",
+        .Online(_) => "online",
+        .Offline(_) => "offline",
+        .NotInTailnet => "not-in-tailnet",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn Presence.path_label(p: Presence) -> str {
+    match p {
+        .Online(path) => match path {
+            .Direct => "direct",
+            .Relay(via) => "relay:$via",
+            .Idle => "idle",
+        },
+        .Offline(.Some(seen)) => "seen $seen",
+        _ => "-",
+    }
+}
+
+pub fn presence_for(c: Config, filter: Option<Filter>) -> Map<str, Presence> needs { Exec } {
+    if filter is .Some(f) && f.needs_online() { return presence_of_all(c, read_tailnet()) }
+    presence_of_all(c, .None)
+}
+
+pub fn presence_of_all(c: Config, net: Option<Tailnet>) -> Map<str, Presence> {
+    let out: Map<str, Presence> = Map.new()
+    for h in c.hosts {
+        let presence: Presence = if h.name == c.current_host {
+            .This
+        } else {
+            match net {
+                .None => .Unknown,
+                .Some(n) => match find_peer(h, n) {
+                    .Some(peer) => peer_presence(peer),
+                    .None => .NotInTailnet,
+                },
+            }
+        }
+        out.insert(h.name.clone(), presence)
+    }
+    out
+}
+
+priv fn peer_presence(p: Peer) -> Presence {
+    if !p.online {
+        // Tailscale writes the zero time for a peer that is online or was never seen.
+        let known = !p.last_seen.is_empty() && !p.last_seen.starts_with("0001-01-01")
+        return .Offline { last_seen: if known { .Some(short_time(p.last_seen)) } else { Option.None } }
+    }
+    let path: NetPath = if !p.cur_addr.is_empty() { .Direct }
+        else if p.active && !p.relay.is_empty() { .Relay(p.relay.clone()) }
+        else { .Idle }
+    .Online(path)
+}
+
+/// `2026-10-08T14:02:11.123Z` becomes `2026-10-08 14:02`.
+priv fn short_time(raw: str) -> str { take_chars(raw, 16).replace("T", " ") }
+
+/// By `tailscale_name` when the host has one, else by name or target. Among several matches an
+/// online peer wins, unless `tailscale_name` chose one by its MagicDNS name.
+priv fn find_peer(h: Host, net: Tailnet) -> Option<Peer> {
+    let names: Vec<str> = match h.tailscale_name {
+        .Some(name) => [std.text.ascii_lower_str(name)],
+        .None => [std.text.ascii_lower_str(h.name), std.text.ascii_lower_str(h.ssh_target), std.text.ascii_lower_str(h.display_target)],
+    }
+    let best: Option<Peer> = .None
+    let best_rank: u8 = 0
+    for key in sorted_keys(net.peer) {
+        let .Some(peer) = net.peer.get_view(key) else { continue }
+        let dns = std.text.ascii_lower_str(std.text.strip_suffix(peer.dns_name, ".") ?? peer.dns_name)
+        let short = (split_once(dns, ".") ?? (dns.clone(), "")).0
+        let by_dns = !dns.is_empty() && (names.contains(dns) || names.contains(short))
+        let by_host = !peer.host_name.is_empty() && names.contains(std.text.ascii_lower_str(peer.host_name))
+        if !by_dns && !by_host { continue }
+        let (first, second) = if h.tailscale_name.is_some() { (by_dns, peer.online) } else { (peer.online, by_dns) }
+        let rank: u8 = 1 + (if first { 2 } else { 0 }) + (if second { 1 } else { 0 })
+        if rank > best_rank {
+            best = .Some(peer.to_owned())
+            best_rank = rank
+        }
+    }
+    best
+}

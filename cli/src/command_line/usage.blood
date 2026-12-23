@@ -1,0 +1,57 @@
+/// Shown after `fleet --help`, and alone when `fleet forward` is asked for something it does not do.
+namespace fleet
+
+pub const USAGE: str = r#"usage:
+  fleet list [--json]
+  fleet status [HOST...] [--where EXPR] [--json]
+  fleet repos [status|compare|doctor] [HOST...] [--where EXPR] [--root PATH]... [--all] [--json]
+  fleet repos inspect NAME [--host HOST]... [--where EXPR] [--root PATH]... [--json]
+  fleet repos diff NAME [--host HOST]... [--where EXPR] [--root PATH]... [--files] [--json]
+  fleet repos doctor HOST --checkout PATH [--verify-remotes] [--json]
+  fleet repos fix PATH --from URL --to URL [--apply] [--json]
+  fleet agents [HOST...] [--where EXPR] [--local] [--json]
+  fleet pick [--where EXPR] [--all]
+  fleet ssh HOST [SESSION] [--forward PORT|LOCAL_PORT:REMOTE_PORT]...
+  fleet shell HOST
+  fleet run HOST COMMAND...
+  fleet copy [-r] SOURCE DESTINATION
+  fleet ports HOST [--json]
+  fleet forward HOST LOCAL_PORT REMOTE_PORT [REMOTE_HOST]
+  fleet forward list [--json] [LOCAL_PORT]
+  fleet forward stop PID...
+  fleet forward delete PID...
+  fleet t3 HOST [LOCAL_PORT]
+  fleet computer HOST
+  fleet tunnel status [--json]
+  fleet tunnel pause PORT
+  fleet tunnel resume PORT
+  fleet doctor [HOST] [--where EXPR] [--json]
+  fleet move HOST SESSION TARGET [--keep] [--force]
+  fleet hook set --state STATE [OPTIONS]
+  fleet hook clear [--agent NAME] [--session-id ID]
+  fleet job start [--name NAME] -- COMMAND...
+  fleet job list|collect|show|logs|wait|stop
+  fleet inbox [--watch|--json]
+  fleet workflow list|run
+  fleet handoff [--goal TEXT] [--next TEXT]
+  fleet config validate
+  fleet completions SHELL
+
+examples:
+  fleet ssh workbox
+  fleet ssh workbox agents --forward 3000 --forward 5173
+  fleet shell workbox
+  fleet run workbox btop
+  fleet copy report.md workbox
+  fleet copy workbox:/tmp/report.md .
+  fleet forward workbox 3000 3000
+  fleet forward list 3000
+  fleet forward delete 12345
+  fleet t3 workbox 51001
+  fleet tunnel status
+  fleet tunnel pause 3000
+  fleet tunnel resume 3000
+  fleet doctor workbox
+  fleet status --where long_running_agents
+  fleet run "$(fleet pick --where '!local,long_running_agents')" make test
+  fleet move workbox agents laptop"#

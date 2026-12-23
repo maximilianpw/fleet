@@ -1,0 +1,57 @@
+/// `fleet list`.
+namespace fleet
+
+pub fn render_list(c: Config) -> str {
+    let out = "Current machine: ${c.current_host}\n\n"
+    out.push(list_row("HOST", "USER", "TARGET", "ROLE", "CLIENT", "ALIASES"))
+    for h in c.hosts {
+        out.push(list_row(h.name, h.user, h.display_target, h.role, if h.client_enrolled { "yes" } else { "no" }, std.text.join(h.aliases, ",")))
+    }
+    out
+}
+
+priv fn list_row(name: str, user: str, target: str, role: str, client: str, aliases: str) -> str {
+    "${pad(name, 18)} ${pad(user, 12)} ${pad(target, 24)} ${pad(role, 16)} ${pad(client, 8)} $aliases\n"
+}
+
+/// Fields are in the order the Rust release printed them.
+@derive(std.Json)
+priv struct ListedHost {
+    aliases: Vec<str>
+    client_enrolled: bool
+    current: bool
+    display_target: str
+    gui: bool
+    long_running_agents: bool
+    name: str
+    os: str
+    role: str
+    ssh_target: str
+    t3code_port: Option<u16>
+    tailscale_name: Option<str>
+    tmux_session: str
+    user: str
+}
+
+@derive(std.Json)
+priv struct Listing { current_host: str, hosts: Vec<ListedHost> }
+
+pub fn render_list_json(c: Config) -> str {
+    let hosts = [ListedHost {
+        aliases: h.aliases.clone()
+        client_enrolled: h.client_enrolled
+        current: h.name == c.current_host
+        display_target: h.display_target.clone()
+        gui: h.gui
+        long_running_agents: h.long_running_agents
+        name: h.name.clone()
+        os: h.os.clone()
+        role: h.role.clone()
+        ssh_target: h.ssh_target.clone()
+        t3code_port: port_number(h.t3code_port)
+        tailscale_name: h.tailscale_name.clone()
+        tmux_session: h.tmux_session.clone()
+        user: h.user.clone()
+    } for h in c.hosts]
+    pretty(Listing { current_host: c.current_host.clone(), hosts })
+}

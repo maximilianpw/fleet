@@ -1,0 +1,21 @@
+/// What `fleet computer` starts: the desktop driver, here or over SSH.
+namespace fleet
+
+/// BatchMode and keepalives make an MCP client fail instead of hanging on a prompt or on a host
+/// that went to sleep.
+pub fn plan_computer(c: Config, token: str) -> Planned fails { Error } {
+    validate_target(token)?
+    let found = c.require(token)?
+    if !found.host.gui { fail .Invalid("fleet: host has no GUI session for Cua Driver: ${found.host.name}") }
+    if found.is_local {
+        return Planned { argv: ["cua-driver", "mcp"], purpose: "run the local Cua Driver MCP server" }
+    }
+    let args: Vec<str> = ["-T"]
+    for option in ["BatchMode=yes", "ForwardAgent=no", "ServerAliveInterval=15", "ServerAliveCountMax=3", "ControlMaster=no", "ControlPath=none"] {
+        args.push("-o")
+        args.push(option.clone())
+    }
+    args.push(found.host.ssh_target.clone())
+    args.push(wrap_script(remote_script("fleet-computer", "exec cua-driver mcp")))
+    ssh(args, "run a remote Cua Driver MCP server")
+}

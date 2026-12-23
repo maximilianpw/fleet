@@ -1,0 +1,49 @@
+/// Follows one command of a job until it ends or is told to stop.
+namespace fleet
+
+const GRACE_NS: u64 = 1_000_000_000
+
+priv fn follow_child(mut child: std.sys.IoChild, mut log: JobLog) -> JobPhase
+    needs { std.sys.ProcSys, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let kill_at: Option<u64> = .None
+    let open = true
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if open { open = copy_output(mut child, mut buf, mut log, 30_000_000)? } else { std.sys.Clock.sleep(std.time.millis(30)) }
+        if kill_at is .Some(at) {
+            // Not reaped until the KILL: the leader's PID keeps the group id from being reused,
+            // even when only a grandchild that ignores TERM is left.
+            if std.sys.Clock.now() < at { continue }
+            signal_child(child.pid(), true, SIGKILL)
+            let _ = child.wait_within(GRACE_NS)?
+            let _ = copy_rest(mut child, mut buf, mut log)?
+            return .Stopped
+        }
+        if child.try_wait()? is .Some(exit) {
+            if open { copy_rest(mut child, mut buf, mut log)? }
+            return .Exited(exit_status(exit))
+        }
+        if stop_asked(log.dir) {
+            signal_child(child.pid(), true, std.os.SIGTERM)
+            kill_at = .Some(std.sys.Clock.now() + GRACE_NS)
+        }
+    }
+}
+
+/// What was written before the end, for at most a second: a background process the command left
+/// behind may hold the stream open and keep writing.
+priv fn copy_rest(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, mut log: JobLog) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + GRACE_NS
+    while std.sys.Clock.now() < until {
+        if !copy_output(mut child, mut buf, mut log, 0)? || buf.is_empty() { return }
+    }
+}
+
+/// Moves one read into the log and leaves it in `buf`. False once the stream has ended.
+priv fn copy_output(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, mut log: JobLog, wait: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    buf.clear()
+    let n = try { child.read_stdout_within(mut buf, wait)? } catch { std.sys.IoError { kind: .TimedOut, .. } => return true, _ => ? }
+    if n == 0 { return false }
+    log.append(buf.view_of())?
+    true
+}

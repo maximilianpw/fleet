@@ -1,0 +1,176 @@
+/// The built program itself, for what no layer can stand in for: replacing the process, the job
+/// worker that outlives its parent, and a closed stdout. `FLEET_BIN` names the program.
+namespace fleet
+
+/// Runs the program from HOME with nothing of the caller's environment.
+fn ran(home: str, script: str) -> Reply needs { Exec, std.sys.Env } fails { std.sys.IoError } {
+    let bin = std.sys.Env.var("FLEET_BIN") ?? ""
+    let path = std.sys.Env.var("PATH") ?? ""
+    Exec.run(Call {
+        argv: ["env", "-i", "HOME=$home", "PATH=$home/bin:$path", "SHELL=$home/bin/myshell", "XDG_STATE_HOME=$home/state", "FLEET_CONFIG=$home/fleet.toml",
+            "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=Dev", "GIT_AUTHOR_EMAIL=dev@example.test", "GIT_COMMITTER_NAME=Dev",
+            "GIT_COMMITTER_EMAIL=dev@example.test", "sh", "-c", "cd; fleet() { '$bin' \"$$@\"; }; $script"]
+        timeout: std.time.seconds(30)
+    })?
+}
+
+/// The same, where the script must end with `code`. Answers its output without the last newline.
+fn ends(home: str, code: u8, script: str) -> str needs { Exec, std.sys.Env, std.test.Asserts } fails { std.sys.IoError } {
+    let reply = ran(home, script)?
+    std.test.assert_eq("$script: ${reply.stdout} ${reply.stderr}", reply.code, code)
+    reply.stdout.trim_end().clone()
+}
+
+test "a command that only starts another program becomes it" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        if std.sys.Env.var("FLEET_BIN").is_none() { return }
+        let scratch = std.r#test.TempDir.with_prefix("fleet-program")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/fleet.toml", full_toml())?
+        let _ = ends(home, 0, "mkdir bin; for p in ssh scp tmux cua-driver myshell tool; do printf '#!/bin/sh\necho \"$${0##*/} $$$$\"; for a do echo \"[$$a]\"; done; exit $${LEAVE:-0}\n' >bin/$$p; done; printf '#!/bin/sh\n' >bin/ps; chmod +x bin/*")?
+        for (args, wants) in [
+            ("ssh workbox", "ssh PID\n[tm-workbox]"),
+            ("ssh workbox agents --forward 3000", "ssh PID\n[-t]\n[-o]\n[ExitOnForwardFailure=yes]\n[-o]\n[ControlMaster=no]\n[-o]\n[ControlPath=none]\n[-L]\n[127.0.0.1:3000:localhost:3000]\n[workbox]\n[/run/current-system/sw/bin/tmux new-session -A -s 'agents']"),
+            ("ssh laptop local", "tmux PID\n[new-session]\n[-A]\n[-s]\n[local]"),
+            ("shell workbox -o RequestTTY=yes", "ssh PID\n[workbox]\n[-o]\n[RequestTTY=yes]"),
+            ("shell laptop -o RequestTTY=yes", "myshell PID"),
+            ("run laptop tool 'hello world' -n --json", "tool PID\n[hello world]\n[-n]\n[--json]"),
+            ("run workbox echo 'hello world'", "ssh PID\n[workbox]\n[echo]\n[hello world]"),
+            ("copy '-a b.md' 'dev:/tmp/a b.md'", "scp PID\n[--]\n[-a b.md]\n[dev:/tmp/a b.md]"),
+            ("computer laptop", "cua-driver PID\n[mcp]"),
+        ] {
+            // The shell's own PID comes back only when Fleet replaced itself.
+            let got = ends(home, 23, "echo $$$$; export LEAVE=23; exec '${std.sys.Env.var("FLEET_BIN") ?? ""}' $args")?
+            let (pid, rest) = split_once(got, "\n") ?? ("", "")
+            std.test.assert_eq(args, rest.clone(), wants.replace("PID", pid))
+        }
+        let missing = ran(home, "rm bin/ps bin/tool; mkdir only; ln -s \"$$(command -v env)\" only/env; PATH=$home/only fleet ssh workbox --forward 5173")?
+        assert missing.code == 1
+        assert missing.stderr.contains("missing command `ps`")
+        assert ends(home, 1, "fleet run laptop no-such-tool 2>&1")?.contains("no-such-tool")
+    }
+}
+
+test "a full or closed stdout ends with a message, and nothing is left half said" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        if std.sys.Env.var("FLEET_BIN").is_none() { return }
+        let scratch = std.r#test.TempDir.with_prefix("fleet-program")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/fleet.toml", THREE_HOSTS)?
+        let closed = ran(home, "fleet list >&-")?
+        assert closed.code == 1
+        assert closed.stderr.starts_with("fleet: ")
+        let bare = ran(home, "rm fleet.toml; unset FLEET_CONFIG; fleet --version && fleet completions fish | head -1")?
+        assert bare.code == 0
+    }
+}
+
+test "a job outlives its starter, keeps private logs, and is collected once" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        if std.sys.Env.var("FLEET_BIN").is_none() { return }
+        let scratch = std.r#test.TempDir.with_prefix("fleet-program")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        let id = ends(home, 0, "fleet job start -- sh -c 'test \"$$FLEET_UNATTENDED\" = 1 || exit 9; echo sensitive; echo error >&2; exit 17'")?
+        assert ends(home, 17, "fleet job wait $id")?.contains("failed (17)")
+        assert ends(home, 0, "fleet job logs $id")? == "sensitive\nerror"
+        assert ends(home, 0, "find state/fleet/jobs -type d -perm /077")? == ""
+        let inbox = ends(home, 0, "fleet inbox --json")?
+        assert at(inbox, "rows.0.group") == "\"needs-you\""
+        assert at(inbox, "rows.0.name") == "\"sh\""
+        for text in [inbox.clone(), ends(home, 0, "fleet job show $id --json")?, ends(home, 0, "fleet handoff --json")?] { assert !text.contains("sensitive") }
+        assert ends(home, 0, "for i in 1 2 3 4; do fleet job collect --json & done | grep -c '\"id\"'; wait")? == "1"
+        assert at(ends(home, 0, "fleet inbox --json")?, "rows") == "[]"
+    }
+}
+
+test "a job is stopped as a group, and one that cannot start says so" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        if std.sys.Env.var("FLEET_BIN").is_none() { return }
+        let scratch = std.r#test.TempDir.with_prefix("fleet-program")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        let id = ends(home, 0, "fleet job start -- sh -c 'trap \"\" TERM; echo started; sleep 30 & echo $$! >child; wait; sleep 30'")?
+        let _ = ends(home, 0, "until [ \"$$(fleet job logs $id)\" = started ] && [ -s child ]; do sleep 0.05; done")?
+        assert at(ends(home, 0, "fleet job stop $id --json")?, "state") == "\"stopped\""
+        let _ = ends(home, 143, "fleet job wait $id")?
+        let _ = ends(home, 0, "! kill -0 \"$$(cat child)\" 2>/dev/null")?
+        let _ = ends(home, 127, "fleet job wait \"$$(fleet job start -- fleet-nonexistent-program)\"")?
+        let _ = ends(home, 1, "fleet job stop ../state")?
+    }
+}
+
+test "a workflow runs its steps in order and stops at the first failure" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        if std.sys.Env.var("FLEET_BIN").is_none() { return }
+        let scratch = std.r#test.TempDir.with_prefix("fleet-program")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/fleet-workflows.toml", "[workflows]\ncheck = [[\"printf\",\"%s\",\"$$(echo literal)\"],[\"sh\",\"-c\",\"exit 12\"],[\"touch\",\"forbidden\"]]\nbad = [[]]\n")?
+        assert at(ends(home, 0, "fleet workflow list --json")?, "check") == "3"
+        let _ = ends(home, 1, "fleet workflow run bad")?
+        assert ends(home, 0, "fleet jobs --json")? == "[]"
+        let id = ends(home, 0, "fleet workflow run check")?
+        let _ = ends(home, 12, "fleet job wait $id")?
+        assert ends(home, 0, "fleet job logs $id")?.contains("$$(echo literal)")
+        assert at(ends(home, 0, "fleet job show $id --json")?, "step") == "2"
+        assert !std.sys.Fs.exists("$home/forbidden")?
+    }
+}
+
+test "a log keeps its end, and a job whose worker died is interrupted" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        if std.sys.Env.var("FLEET_BIN").is_none() { return }
+        let scratch = std.r#test.TempDir.with_prefix("fleet-program")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        let id = ends(home, 0, "fleet job start -- sh -c 'head -c 1200000 /dev/zero | tr \"\\000\" x; echo tail'")?
+        let _ = ends(home, 0, "fleet job wait $id")?
+        assert ends(home, 0, "fleet job logs $id | tail -c 5")? == "tail"
+        assert ends(home, 0, "test \"$$(fleet job logs $id | wc -c)\" -le 1048576 && echo kept")? == "kept"
+        let file = "$home/state/fleet/jobs/$id/status.json"
+        let was = std.sys.Fs.read_text(file)?
+        assert was.contains("exited")
+        std.sys.write_text(file, was.replace("exited", "running"))?
+        assert at(ends(home, 0, "fleet job show $id --json")?, "state") == "\"interrupted\""
+        let _ = ends(home, 1, "fleet job stop $id")?
+    }
+}
+
+test "a handoff trusts a result only while the checkout is unchanged" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        if std.sys.Env.var("FLEET_BIN").is_none() { return }
+        let scratch = std.r#test.TempDir.with_prefix("fleet-program")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        let id = ends(home, 0, "mkdir app elsewhere bin; cd app; git init -q; git commit -qm init --allow-empty; echo first >untracked; id=$$(fleet job start -- true); fleet job wait $$id >/dev/null; echo $$id")?
+        assert ends(home, 0, "cd app; fleet handoff --goal Review --constraint Local --next Decide")?.contains("same checkout")
+        let after = ends(home, 0, "cd app; echo second >untracked; fleet handoff --goal Review --constraint Local --next Decide")?
+        for part in ["Review", "Local", "Decide", "stale after edits"] { assert after.contains(part) }
+        assert !ends(home, 0, "cd elsewhere; fleet handoff --json")?.contains(id)
+
+        // JJ is asked for its last snapshot, never to take one.
+        let jj = ends(home, 0, "mkdir -p jj/.jj; cd jj; printf '#!/bin/sh\n[ \"$$*\" = \"--ignore-working-copy log -r @ --no-graph -T commit_id\" ] || exit 1\ncat saved\n' >~/bin/jj; chmod +x ~/bin/jj; printf abc123 >saved; fleet job wait $$(fleet job start -- true) >/dev/null; fleet handoff; printf def456 >saved; fleet handoff")?
+        assert jj.contains("JJ abc123") && jj.contains("unverified checkout") && jj.contains("stale after edits")
+    }
+}
+
+test "herdr and hook reports of one agent are one inbox row, without the question asked" {
+    provide { Exec.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        if std.sys.Env.var("FLEET_BIN").is_none() { return }
+        let scratch = std.r#test.TempDir.with_prefix("fleet-program")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = std.sys.Fs.resolve(scratch.path())?
+        std.sys.write_text("$home/answer", r#"{"result":{"agents":[{"pane_id":"w1:p2","terminal_id":"t1","agent":"pi","agent_status":"unknown","agent_session":{"kind":"id","value":"abc"}}]}}"#)?
+        let both = ends(home, 0, "mkdir bin; printf '#!/bin/sh\n[ \"$$*\" = \"agent list\" ] && cat ~/answer\n' >bin/herdr; chmod +x bin/herdr; fleet hook set --agent pi --session-id abc --state needs-input --request stay-out; HERDR_ENV=1 fleet inbox --json")?
+        assert at(both, "rows.1") == ""
+        assert at(both, "rows.0.source") == "\"herdr\""
+        assert at(both, "rows.0.group") == "\"needs-you\""
+        assert !both.contains("stay-out")
+        let alone = ends(home, 0, "rm answer; HERDR_ENV=1 fleet inbox --json")?
+        assert at(alone, "rows.0.source") == "\"hook\""
+        assert at(alone, "warnings.0") != ""
+    }
+}

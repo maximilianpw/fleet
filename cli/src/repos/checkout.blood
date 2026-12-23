@@ -1,0 +1,99 @@
+/// One checkout and its Git state, as `repo_scan` found it.
+namespace fleet
+
+@derive(Eq)
+pub struct HostScan { pub host: str, pub scan: Scan }
+
+@derive(Eq)
+pub enum Scan {
+    Unconfigured
+    Offline
+    Unreachable
+    Auth
+    Timeout
+    NoGit
+    ProbeFailed
+    Scanned { found: ScanFound }
+}
+
+@derive(Eq)
+pub struct ScanFound {
+    pub truncated_roots: Vec<str>
+    pub unavailable_roots: Vec<str>
+    pub timed_out: bool
+    pub checkouts: Vec<Checkout>
+}
+
+@derive(Eq)
+pub struct Checkout { pub path: str, pub git: CheckoutGit, pub details: Option<Details> }
+
+@derive(Eq)
+pub enum CheckoutGit { Error { reason: str }, Read { state: GitState } }
+
+@derive(Eq, std.Json)
+pub struct GitState {
+    pub branch: Option<str>
+    pub head: Option<str>
+    pub unborn: bool
+    /// `.None` when a filter or submodule makes the answer unsafe or unreliable to compute.
+    pub dirty: Option<bool>
+    pub untracked: bool
+    pub unverified_reason: Option<str>
+    pub upstream: Upstream
+    /// A normalized identity, or `absent` or `unsupported`.
+    pub origin: str
+    pub verification: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(tag: "state", rename_all: "snake_case")
+pub enum Upstream {
+    None
+    Missing { name: str }
+    Cached { name: str, commit: str, ahead: u64, behind: u64 }
+}
+
+pub fn GitState.matches_cache(g: GitState) -> bool {
+    g.dirty == Option.Some(false) && !g.untracked && is_repo_identity(g.origin) && g.upstream is .Cached { ahead: 0, behind: 0, .. }
+}
+
+pub fn GitState.issues(g: GitState) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.origin == "absent" { out.push("no_origin") }
+    if g.origin == "unsupported" { out.push("unsupported_origin") }
+    if g.verification == "failed" { out.push("origin_check_failed") }
+    match g.upstream {
+        .None => if g.branch.is_some() { out.push("no_upstream") },
+        .Missing(_) => out.push("upstream_not_cached"),
+        .Cached { ahead, behind, .. } => if ahead > 0 && behind > 0 { out.push("diverged_from_cache") },
+    }
+    if g.dirty.is_none() { out.push("worktree_unverified") }
+    out
+}
+
+pub fn GitState.verdict(g: GitState) -> str {
+    let issues = g.issues()
+    let text = if issues.is_empty() { "no cached issues" } else { std.text.join(issues, ", ").replace("_", " ") }
+    "$text  origin: ${g.origin}  verification: ${g.verification.replace("_", " ")}"
+}
+
+pub fn GitState.summary(g: GitState, with_origin: bool) -> str {
+    let out = ""
+    if g.head is .Some(id) { out.push("${id[..10]}  ") }
+    out.push(g.branch ?? "detached HEAD")
+    if g.unborn { out.push(" (unborn)") }
+    match g.upstream {
+        .None => if g.branch.is_some() { out.push("  no upstream") },
+        .Missing(name) => out.push("  upstream missing from cache: $name"),
+        .Cached { ahead, behind, .. } => out.push("  ahead $ahead behind $behind"),
+    }
+    match g.dirty {
+        .None => out.push("  unverified (${g.unverified_reason ?? "unknown"})"),
+        .Some(true) => out.push("  dirty"),
+        .Some(false) => if !g.untracked { out.push("  clean") },
+    }
+    if g.untracked { out.push(if g.dirty == Option.Some(false) { "  untracked" } else { ", untracked" }) }
+    if g.upstream is .Cached { name, commit, .. } { out.push("  $name@${commit[..10]}") }
+    if with_origin { out.push("  origin: ${g.origin}") }
+    out
+}

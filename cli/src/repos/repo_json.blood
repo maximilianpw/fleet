@@ -1,0 +1,124 @@
+/// `fleet repos --json`.
+namespace fleet
+
+@derive(std.Json)
+priv struct ReposJson {
+    current_host: str
+    @std.Json(omit_empty: true)
+    findings: Option<Vec<FindingJson>>
+    @std.Json(omit_empty: true)
+    groups: Option<Vec<GroupJson>>
+    @std.Json(raw: true)
+    hosts: str
+    remote_verified: bool
+}
+
+@derive(std.Json)
+priv struct MemberJson {
+    host: str
+    path: str
+    head: Option<str>
+    branch: Option<str>
+    @std.Json(omit_empty: true)
+    matched_via: Option<str>
+}
+
+@derive(std.Json)
+priv struct GroupJson { origin: str, comparison: str, members: Vec<MemberJson> }
+
+@derive(std.Json)
+priv struct FindingJson { host: str, path: str, issue: str }
+
+@derive(std.Json)
+priv struct ScanJson { host: str, state: str }
+
+@derive(std.Json)
+priv struct FoundJson {
+    truncated: bool
+    truncated_roots: Vec<str>
+    timed_out: bool
+    unavailable_roots: Vec<str>
+    @std.Json(raw: true)
+    checkouts: str
+}
+
+@derive(std.Json)
+priv struct CheckoutJson { path: str, status: str }
+
+@derive(std.Json)
+priv struct ReasonJson { reason: str }
+
+@derive(std.Json)
+priv struct DetailsJson { details: Details }
+
+pub fn repos_json(c: Config, hosts: Vec<HostScan>, view: RepoView) -> str {
+    let read = read_checkouts(hosts)
+    let groups: Option<Vec<GroupJson>> = .None
+    let findings: Option<Vec<FindingJson>> = .None
+    match view {
+        .Compare => groups = .Some([group_json(c, g) for g in compare_repos(c, hosts)]),
+        .Doctor | .Checkout(_) => {
+            let rows: Vec<FindingJson> = []
+            for x in read { for issue in x.git.issues() { rows.push(FindingJson { host: x.host.clone(), path: x.path.clone(), issue: issue.clone() }) } }
+            findings = .Some(rows)
+        },
+        .Status | .All => (),
+    }
+    pretty(ReposJson {
+        current_host: c.current_host.clone()
+        findings
+        groups
+        hosts: hosts_json(hosts)
+        remote_verified: read.find_index({ x => x.git.verification == "reachable" }).is_some()
+    })
+}
+
+priv fn group_json(c: Config, g: RepoGroup) -> GroupJson {
+    let members = [MemberJson {
+        host: x.host.clone(), path: x.path.clone(), head: x.git.head.clone(), branch: x.git.branch.clone()
+        matched_via: if c.repo_aliases.contains(x.git.origin) { .Some("alias") } else { Option.None }
+    } for x in g.members]
+    GroupJson { origin: g.origin.clone(), comparison: g.comparison.clone(), members }
+}
+
+pub fn hosts_json(hosts: Vec<HostScan>) -> str {
+    let rows: Vec<str> = []
+    for h in hosts {
+        let row = std.json.encode(ScanJson { host: h.host.clone(), state: scan_word(h.scan) })
+        if h.scan is .Scanned(found) {
+            row = merge_objects(row, std.json.encode(FoundJson {
+                truncated: !found.truncated_roots.is_empty()
+                truncated_roots: found.truncated_roots.clone()
+                timed_out: found.timed_out
+                unavailable_roots: found.unavailable_roots.clone()
+                checkouts: json_array([checkout_json(x) for x in found.checkouts])
+            }))
+        }
+        rows.push(row)
+    }
+    json_array(rows)
+}
+
+priv fn checkout_json(x: Checkout) -> str {
+    let out = match x.git {
+        .Error(reason) => merge_objects(std.json.encode(CheckoutJson { path: x.path.clone(), status: "error" }), std.json.encode(ReasonJson { reason: reason.clone() })),
+        .Read(git) => merge_objects(std.json.encode(CheckoutJson { path: x.path.clone(), status: "ok" }), std.json.encode(git.clone())),
+    }
+    match x.details {
+        .Some(details) => merge_objects(out, std.json.encode(DetailsJson { details: details.clone() })),
+        .None => out,
+    }
+}
+
+priv fn scan_word(s: Scan) -> str {
+    match s {
+        .Unconfigured => "unconfigured",
+        .Offline => "offline",
+        .Unreachable => "unreachable",
+        .Auth => "auth",
+        .Timeout => "timeout",
+        .NoGit => "no_git",
+        .ProbeFailed => "probe_failed",
+        .Scanned(_) => "scanned",
+    }
+}

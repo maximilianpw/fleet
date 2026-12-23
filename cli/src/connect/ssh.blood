@@ -1,0 +1,82 @@
+/// What `ssh`, `shell` and `run` start. Each `plan_` function is pure: it turns a configuration and
+/// a request into argv, which `main` execs.
+/// 
+/// A name the configuration does not know still works where OpenSSH config may define it:
+/// `ssh X` uses `tm-X`, `shell` and `run` use `X`, and `forward` uses `fleet-forward-X`.
+namespace fleet
+
+priv fn ssh(args: Vec<str>, purpose: str) -> Planned {
+    let argv: Vec<str> = ["ssh"]
+    argv.append_cloned(args)
+    Planned { argv, purpose: purpose.clone() }
+}
+
+pub fn plan_ssh(c: Config, token: str, want: Attachment) -> Planned fails { Error } {
+    validate_target(token)?
+    let found = c.resolve(token)
+    if found is .Some(r) && r.is_local {
+        if !want.forwards.is_empty() { fail .Invalid("fleet: --forward requires a remote Fleet host") }
+        let session = (want.session ?? "main").clone()
+        return Planned { argv: ["tmux", "new-session", "-A", "-s", session], purpose: "attach a local tmux session" }
+    }
+    let purpose = "open a remote SSH session"
+    let forwards = attached_forward_args(want.forwards)
+    // A tmux_target is an OpenSSH alias that starts tmux itself, so it applies only to the default session.
+    if want.session is .None {
+        let alias: Option<str> = match found {
+            .Some(r) => r.host.tmux_target.clone(),
+            .None => .Some("tm-$token"),
+        }
+        if alias is .Some(target) {
+            forwards.push(target.clone())
+            return ssh(forwards, purpose)
+        }
+    }
+    let (target, tmux, default_session) = match found {
+        .Some(r) => (r.host.ssh_target.clone(), r.host.tmux_command.clone(), r.host.tmux_session.clone()),
+        .None => (token.clone(), "tmux", "main"),
+    }
+    let args: Vec<str> = ["-t"]
+    args.append_cloned(forwards)
+    args.push(target)
+    args.push("$tmux new-session -A -s '${want.session ?? default_session}'")
+    ssh(args, purpose)
+}
+
+priv fn attached_forward_args(forwards: Vec<AttachedForward>) -> Vec<str> {
+    if forwards.is_empty() { return [] }
+    let args: Vec<str> = ["-o", "ExitOnForwardFailure=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none"]
+    for f in forwards {
+        args.push("-L")
+        args.push("127.0.0.1:${f.local}:localhost:${f.remote}")
+    }
+    args
+}
+
+pub fn plan_shell(c: Config, token: str, extra: Vec<str>, local_shell: str) -> Planned fails { Error } {
+    validate_target(token)?
+    let found = c.resolve(token)
+    if found is .Some(r) && r.is_local { return Planned { argv: [local_shell.clone()], purpose: "open a local shell" } }
+    let args: Vec<str> = [ssh_target_of(found, token)]
+    args.append_cloned(extra)
+    ssh(args, "open a remote shell")
+}
+
+/// Remote words go to OpenSSH as they are. It joins them with spaces and the login shell parses
+/// the result, which is why `run box 'a | b'` works.
+pub fn plan_run(c: Config, token: str, command: Vec<str>) -> Planned fails { Error } {
+    validate_target(token)?
+    if command.is_empty() { fail .Invalid("fleet: run requires a command") }
+    let found = c.resolve(token)
+    if found is .Some(r) && r.is_local { return Planned { argv: command.clone(), purpose: "run a local command" } }
+    let args: Vec<str> = [ssh_target_of(found, token)]
+    args.append_cloned(command)
+    ssh(args, "run a remote command")
+}
+
+priv fn ssh_target_of(found: Option<Resolved>, token: str) -> str {
+    match found {
+        .Some(r) => r.host.ssh_target.clone(),
+        .None => token.clone(),
+    }
+}

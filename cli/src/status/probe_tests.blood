@@ -1,0 +1,13 @@
+/// Reading the answer of a status probe.
+namespace fleet
+
+test "a status probe tells a missing tool from a silent one" {
+    let whole = parse_probe("@fleet\nfleet 0.1.0\n@tmux\nok\nmain|1|3\nagents|0|1\n@agents\n[]\n@end\n")
+    assert whole.complete
+    assert whole.tools.fleet == FleetFound.Version("0.1.0")
+    assert whole.tools.sessions == [TmuxSession { name: "main", attached: true, windows: 3 }, TmuxSession { name: "agents", attached: false, windows: 1 }]
+    assert whole.agents is .Some(_)
+    let bare = parse_probe("@fleet\nmissing\n@tmux\nmissing\n@agents\n@end\n")
+    assert bare.complete && bare.tools.fleet is .Missing && bare.tools.tmux is .Missing && bare.agents is .None
+    assert !parse_probe("@fleet\nfleet 0.1.0\n@tmux\nok\nmain|1|3\n").complete
+}

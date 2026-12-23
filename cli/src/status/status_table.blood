@@ -1,0 +1,48 @@
+/// `fleet status` as text.
+namespace fleet
+
+pub fn render_status(current: str, snapshots: Vec<Snapshot>, now: u64) -> str {
+    let out = "Current machine: $current\n\n"
+    out.push("${pad("HOST", 18)} ${pad("NETWORK", 10)} ${pad("PATH", 21)} ${pad("FLEET", 9)} ${pad("SESSIONS", 28)} AGENTS\n")
+    for s in snapshots {
+        let fleet = match s.tools.fleet {
+            .Version(version) => printable(version),
+            .Missing => "missing",
+            .Unknown => "-",
+        }
+        let sessions = trouble(s) ?? session_summary(s.tools)
+        out.push("${pad(s.host, 18)} ${pad(s.presence.network_label(), 10)} ${pad(s.presence.path_label(), 21)} ${pad(fleet, 9)} ${pad(sessions, 28)} ${agent_summary(s)}\n")
+    }
+    let agents = render_agent_rows(snapshots, now)
+    if !agents.is_empty() { out.push("\n$agents") }
+    out
+}
+
+priv fn trouble(s: Snapshot) -> Option<str> {
+    match s.reach {
+        .Local | .Reachable => .None,
+        .Skipped => .Some("offline"),
+        .Auth => .Some("ssh auth failure"),
+        .Unavailable => .Some("unreachable"),
+    }
+}
+
+priv fn session_summary(t: Tools) -> str {
+    if t.tmux is .Missing { return "tmux missing" }
+    if t.sessions.is_empty() { return "-" }
+    std.text.join([if s.attached { "${printable(s.name)}*" } else { printable(s.name) } for s in t.sessions], ",")
+}
+
+priv fn agent_summary(s: Snapshot) -> str {
+    let .Some(agents) = s.agents else {
+        if trouble(s).is_some() { return "?" }
+        return if s.reach is .Reachable && s.tools.fleet is .Missing { "no fleet" } else { "-" }
+    }
+    let parts: Vec<str> = []
+    for state in [AgentState.NeedsInput, .Running, .Done, .Idle, .Gone] {
+        let count: u64 = 0
+        for agent in agents { if agent.state == state { count += 1 } }
+        if count > 0 { parts.push("${state.label()} $count") }
+    }
+    if parts.is_empty() { "-" } else { std.text.join(parts, ", ") }
+}

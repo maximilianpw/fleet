@@ -1,0 +1,74 @@
+/// The one script a host answers with its Fleet version, tmux sessions and agent records.
+namespace fleet
+
+@derive(Eq)
+pub struct Probe { pub tools: Tools, pub agents: Option<Vec<AgentRecord>>, pub complete: bool }
+
+@derive(Eq)
+pub struct Tools { pub fleet: FleetFound, pub tmux: TmuxFound, pub sessions: Vec<TmuxSession> }
+
+@derive(Eq)
+pub enum FleetFound { Version { version: str }, Missing, Unknown }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TmuxFound { Ok, Missing, Unknown }
+
+@derive(Eq, std.Json)
+pub struct TmuxSession { pub name: str, pub attached: bool, pub windows: u32 }
+
+const NO_TOOLS: Tools = Tools { fleet: .Unknown, tmux: .Unknown, sessions: [] }
+
+/// Section markers keep parsing independent of what each tool prints.
+pub fn probe_script(tmux: str) -> str {
+    remote_script("fleet-probe", r##"echo @fleet; if command -v fleet >/dev/null 2>&1; then fleet --version 2>/dev/null; else echo missing; fi; echo @tmux; if command -v TMUX_COMMAND >/dev/null 2>&1; then echo ok; TMUX_COMMAND list-sessions -F "#{session_name}|#{session_attached}|#{session_windows}" 2>/dev/null; else echo missing; fi; echo @agents; if command -v fleet >/dev/null 2>&1; then fleet agents --local --json 2>/dev/null; fi; echo @end"##.replace("TMUX_COMMAND", tmux))
+}
+
+pub fn parse_probe(stdout: str) -> Probe {
+    let section = ""
+    let fleet: Vec<str> = []
+    let tmux: Vec<str> = []
+    let agents = ""
+    let complete = false
+    for line in stdout.lines() {
+        let text = line.trim()
+        if text == "@end" { complete = true; break }
+        if text == "@fleet" || text == "@tmux" || text == "@agents" { section = text; continue }
+        match section {
+            "@fleet" => if !text.is_empty() { fleet.push(text) },
+            "@tmux" => if !text.is_empty() { tmux.push(text) },
+            "@agents" => agents.push("$line\n"),
+            _ => (),
+        }
+    }
+    let version: FleetFound = if fleet.is_empty() { .Unknown }
+        else if fleet[0] == "missing" { .Missing }
+        else { .Version(after_prefix(fleet[0], "fleet ")) }
+    let found: TmuxFound = if tmux.is_empty() { .Unknown }
+        else if tmux[0] == "ok" { .Ok }
+        else if tmux[0] == "missing" { .Missing }
+        else { .Unknown }
+    let sessions = if found is .Ok { parse_sessions(tmux.slice(1, tmux.len())) } else { [] }
+    Probe { tools: Tools { fleet: version, tmux: found, sessions }, agents: parse_agent_records(agents), complete }
+}
+
+/// `name|attached|windows`
+priv fn parse_sessions(lines: Vec<str>) -> Vec<TmuxSession> {
+    let out: Vec<TmuxSession> = []
+    for line in lines {
+        let parts = line.split("|")
+        if parts.len() != 3 || parts[0].is_empty() { continue }
+        let attached = parse_u32(parts[1].trim()) ?? continue
+        let windows = parse_u32(parts[2].trim()) ?? continue
+        out.push(TmuxSession { name: parts[0].clone(), attached: attached > 0, windows })
+    }
+    out
+}
+
+pub fn local_tools() -> Tools needs { Exec } {
+    let fleet = FleetFound.Version(VERSION)
+    match ask_tmux(["list-sessions", "-F", r"#{session_name}|#{session_attached}|#{session_windows}"]) {
+        .Some(reply) => Tools { fleet, tmux: .Ok, sessions: parse_sessions(reply.stdout.lines()) },
+        .None => Tools { fleet, tmux: .Missing, sessions: [] },
+    }
+}

@@ -1,0 +1,54 @@
+/// The order of the inbox, and its keys and screen.
+namespace fleet
+
+fn job_named(id: str, phase: JobPhase) -> Job {
+    let j = Job { id: id.clone(), name: "check", cwd: "/repo", started_ms: 0, finished_ms: .Some(5_000), step: 1, steps: 1, checkout: .None }
+    j.enter(phase)
+    j
+}
+
+fn pane_named(id: str, status: str, session: Option<HerdrSession>) -> HerdrPane {
+    HerdrPane { pane_id: id.clone(), terminal_id: "t1", agent: "claude", agent_status: status.clone(), cwd: .Some("/repo"), foreground_cwd: .None, agent_session: session.clone() }
+}
+
+fn told_of(rows: Vec<InboxRow>) -> Vec<str> { ["${r.item.group.title()} ${r.item.source} ${r.item.id}" for r in rows] }
+
+test "the inbox puts what waits for you first, and one agent on one row" {
+    let hooks = parse_agent_records(WAITING_AGENT) ?? []
+    let jobs: Vec<Job> = [job_named("ok", .Exited(0)), job_named("bad", .Exited(3)), job_named("cut", .Interrupted), job_named("run", .Running)]
+    let rows = merge_inbox(jobs, [pane_named("p1", "unknown", .Some(HerdrSession { kind: "id", value: "abc" }))], hooks, 60_000)
+    assert told_of(rows) == ["NEEDS YOU job bad", "NEEDS YOU herdr p1", "READY FOR REVIEW job ok", "WORKING job run", "UNVERIFIED job cut"]
+    assert rows[1].item.detail.starts_with("hook ")
+    let apart = merge_inbox([], [pane_named("p1", "working", .Some(HerdrSession { kind: "id", value: "other" }))], hooks, 60_000)
+    assert told_of(apart) == ["NEEDS YOU hook pane-4", "WORKING herdr p1"]
+    for row in apart { assert !row.item.detail.contains("permission") }
+}
+
+test "keys, with arrows in either mode and pastes that mean nothing" {
+    assert parse_keys("\x1b[A\x1bOBjk\raq") == [Key.Up, .Down, .Down, .Up, .Enter, .Acknowledge, .Quit]
+    assert parse_keys("\x1b") == [Key.Escape]
+    assert parse_keys("\x1b[1;5Cx") == [Key.Other, .Other]
+    assert parse_keys("\x1b[1") == Vec<Key>.new()
+}
+
+test "the watch screen moves, opens a log, and keeps its place when the list changes" {
+    let before = Inbox { rows: merge_inbox([job_named("a", .Exited(1)), job_named("b", .Exited(1))], [], parse_agent_records(WAITING_AGENT) ?? [], 60_000), warnings: ["Herdr unavailable"] }
+    let v = InboxView {}
+    assert v.press(.Up, before) is .Nothing && v.index == 0
+    assert v.press(.Down, before) is .Nothing && v.index == 1
+    assert v.press(.Acknowledge, before) is .AcknowledgeRow
+    let after = Inbox { rows: merge_inbox([job_named("b", .Exited(1))], [], [], 60_000), warnings: [] }
+    v.follow(before, after)
+    assert v.index == 0
+    assert v.press(.Enter, after) is .Nothing && v.log == Option.Some("b")
+    let screen = draw_inbox(v, after, "one\ntwo\x1b[2J\nthree\nfour", 40, 7)
+    assert screen.contains("four") && screen.contains("three") && !screen.contains("one")
+    assert !draw_inbox(v, after, "x\x1b[2Jy", 40, 9).contains("x\x1b[2Jy")
+    assert v.press(.Escape, after) is .Nothing && v.log.is_none()
+    assert v.press(.Escape, after) is .Leave
+
+    let hooked = InboxView { index: 2 }
+    assert hooked.press(.Enter, before) is .Nothing && hooked.message.contains("no Herdr pane")
+    assert draw_inbox(InboxView { index: 2 }, before, "", 90, 6).contains("› ")
+    for height in 0..5 { let _ = draw_inbox(v, before, "", 0, height) }
+}

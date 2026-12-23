@@ -1,0 +1,117 @@
+/// Merges jobs, Herdr panes and hook reports into rows, and says how urgent each is.
+namespace fleet
+
+@derive(Eq)
+pub struct InboxRow { pub item: InboxItem, pub target: Target }
+
+@derive(Eq, std.Json)
+pub struct InboxItem {
+    pub group: Urgency
+    pub source: str
+    pub id: str
+    pub name: str
+    pub directory: str
+    pub detail: str
+}
+
+@derive(Eq)
+pub enum Target {
+    LocalJob
+    /// The terminal and session are checked again before focusing, because Herdr reuses pane ids.
+    HerdrPane { terminal: str, session: Option<HerdrSession> }
+    HookOnly
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Urgency { NeedsYou, Review, Working, Unknown, Idle }
+
+pub fn Urgency.title(u: Urgency) -> str {
+    match u {
+        .NeedsYou => "NEEDS YOU",
+        .Review => "READY FOR REVIEW",
+        .Working => "WORKING",
+        .Unknown => "UNVERIFIED",
+        .Idle => "IDLE",
+    }
+}
+
+priv fn Urgency.rank(u: Urgency) -> u64 {
+    match u { .NeedsYou => 0, .Review => 1, .Working => 2, .Unknown => 3, .Idle => 4 }
+}
+
+/// Merges the sources. An agent that both Herdr and a hook report appears once, as the Herdr row,
+/// because only that one can be focused.
+pub fn merge_inbox(jobs: Vec<Job>, panes: Vec<HerdrPane>, hooks: Vec<AgentRecord>, now: u64) -> Vec<InboxRow> {
+    let rows: Vec<InboxRow> = []
+    for job in jobs {
+        if job.seen { continue }
+        rows.push(InboxRow {
+            item: InboxItem { group: job_urgency(job.phase()), source: "job", id: job.id.clone(), name: job.name.clone(), directory: job.cwd.clone(), detail: job.detail(now) }
+            target: .LocalJob
+        })
+    }
+    for p in panes {
+        let directory: Option<str> = if p.foreground_cwd.is_some() { p.foreground_cwd.clone() } else { p.cwd.clone() }
+        rows.push(InboxRow {
+            item: InboxItem {
+                group: pane_urgency(p.agent_status), source: "herdr", id: p.pane_id.clone(), name: p.agent.clone(),
+                directory: directory ?? "", detail: p.agent_status.clone(),
+            }
+            target: .HerdrPane { terminal: p.terminal_id.clone(), session: p.agent_session.clone() }
+        })
+    }
+    let secs = now / 1000
+    for hook in hooks {
+        let age = if secs > hook.updated_at { secs - hook.updated_at } else { 0 }
+        let .Some(group) = hook_urgency(hook.state, age) else { continue }
+        let detail = "${hook.state.label()} · ${age_label(secs, hook.updated_at)} ago"
+        let known = false
+        for i in 0..rows.len() {
+            if !is_same_agent(rows[i], hook) { continue }
+            known = true
+            // Herdr may know only that an agent is there. The hook then says what it is doing.
+            if rows[i].item.group is .Unknown {
+                rows[i].item.group = group
+                rows[i].item.detail = "hook $detail"
+            }
+            break
+        }
+        if known { continue }
+        rows.push(InboxRow {
+            item: InboxItem { group, source: "hook", id: hook.key.clone(), name: hook.agent.clone(), directory: (hook.cwd ?? "").clone(), detail }
+            target: .HookOnly
+        })
+    }
+    rows.sort_by_key({ r => r.item.group.rank() })
+    rows
+}
+
+priv fn is_same_agent(row: InboxRow, hook: AgentRecord) -> bool {
+    let .HerdrPane { session: .Some(s), .. } = row.target else { return false }
+    if row.item.name != hook.agent || s.value.is_empty() { return false }
+    match s.kind { "id" => (hook.session_id ?? "") == s.value, "path" => (hook.transcript ?? "") == s.value, _ => false }
+}
+
+priv fn job_urgency(phase: JobPhase) -> Urgency {
+    match phase {
+        .Exited(code) => if code == 0 { .Review } else { .NeedsYou },
+        .Running => .Working,
+        .Interrupted => .Unknown,
+        .Stopped => .NeedsYou,
+    }
+}
+
+priv fn pane_urgency(status: str) -> Urgency {
+    match status { "working" => .Working, "blocked" => .NeedsYou, "done" => .Review, "idle" => .Idle, _ => .Unknown }
+}
+
+priv fn hook_urgency(state: AgentState, age: u64) -> Option<Urgency> {
+    match state {
+        .Gone => .None,
+        .NeedsInput => .Some(.NeedsYou),
+        .Running => .Some(if age > 3600 { .Unknown } else { .Working }),
+        .Done => .Some(.Review),
+        .Idle => .Some(.Idle),
+    }
+}
