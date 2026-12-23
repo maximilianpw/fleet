@@ -8,6 +8,9 @@
 // tests/configFieldParity.test.ts enforces the three-way parity — a missing or
 // extra entry anywhere fails CI.
 
+import { ADDITION_FIELDS } from './visualConfigAdditions';
+import { SERVER_FIELDS } from './visualConfigServer';
+
 export type VisualSectionId =
   'connectivity' | 'network' | 'logging' | 'quota' | 'streaming' | 'advanced' | 'payload';
 
@@ -36,691 +39,408 @@ type Translate = (key: string) => string;
 // Compact helper: every label/hint key lives under config_management.visual.
 const L = (key: string) => `config_management.visual.${key}`;
 
-export const CONFIG_FIELD_SEARCH_INDEX: ConfigFieldSearchEntry[] = [
-  {
-    fieldId: 'routingSessionAffinitySubagents',
-    sectionId: 'network',
-    labelKey: L('additions.routingSessionAffinitySubagents.label'),
-    hintKey: L('additions.routingSessionAffinitySubagents.hint'),
-    yamlKeys: ['routing', 'session-affinity-subagents'],
-  },
-  {
-    fieldId: 'saveCooldownStatus',
-    sectionId: 'network',
-    labelKey: L('additions.saveCooldownStatus.label'),
-    hintKey: L('additions.saveCooldownStatus.hint'),
-    yamlKeys: ['routing', 'cooldown', 'save-cooldown-status'],
-  },
-  {
-    fieldId: 'transientErrorCooldownSeconds',
-    sectionId: 'network',
-    labelKey: L('additions.transientErrorCooldownSeconds.label'),
-    hintKey: L('additions.transientErrorCooldownSeconds.hint'),
-    yamlKeys: ['routing', 'cooldown', 'transient-error-cooldown-seconds'],
-  },
-  {
-    fieldId: 'videoResultAuthCacheTTL',
-    sectionId: 'network',
-    labelKey: L('additions.videoResultAuthCacheTTL.label'),
-    hintKey: L('additions.videoResultAuthCacheTTL.hint'),
-    yamlKeys: ['multimedia', 'video-result-auth-cache-ttl'],
-  },
-  {
-    fieldId: 'claudeHeaderTimezone',
-    sectionId: 'advanced',
-    labelKey: L('additions.claudeHeaderTimezone.label'),
-    hintKey: L('additions.claudeHeaderTimezone.hint'),
-    yamlKeys: ['oauth', 'providers', 'claude', 'header-defaults', 'timezone'],
-  },
-  {
-    fieldId: 'claudeModelLevelCooling',
-    sectionId: 'advanced',
-    labelKey: L('additions.claudeModelLevelCooling.label'),
-    hintKey: L('additions.claudeModelLevelCooling.hint'),
-    yamlKeys: ['oauth', 'providers', 'claude', 'model-level-cooling'],
-  },
-  {
-    fieldId: 'claudeDisableCloakMode',
-    sectionId: 'advanced',
-    labelKey: L('additions.claudeDisableCloakMode.label'),
-    hintKey: L('additions.claudeDisableCloakMode.hint'),
-    yamlKeys: ['oauth', 'providers', 'claude', 'disable-claude-cloak-mode'],
-  },
-  {
-    fieldId: 'claudeCodeDisableCloakingModelList',
-    sectionId: 'advanced',
-    labelKey: L('additions.claudeCodeDisableCloakingModelList.label'),
-    hintKey: L('additions.claudeCodeDisableCloakingModelList.hint'),
-    yamlKeys: ['oauth', 'providers', 'claude', 'claude-code', 'disable-cloaking-model-list'],
-  },
-  {
-    fieldId: 'codexDisableCloaking',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexDisableCloaking.label'),
-    hintKey: L('additions.codexDisableCloaking.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'disable-codex-cloaking'],
-  },
-  {
-    fieldId: 'codexModelLevelCooling',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexModelLevelCooling.label'),
-    hintKey: L('additions.codexModelLevelCooling.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'model-level-cooling'],
-  },
-  {
-    fieldId: 'codexStreamBootstrapBuffering',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexStreamBootstrapBuffering.label'),
-    hintKey: L('additions.codexStreamBootstrapBuffering.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'stream-bootstrap-buffering'],
-  },
-  {
-    fieldId: 'codexStreamBootstrapTimeout',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexStreamBootstrapTimeout.label'),
-    hintKey: L('additions.codexStreamBootstrapTimeout.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'stream-bootstrap-timeout'],
-  },
-  {
-    fieldId: 'codexOptimizeMultiAgentV2',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexOptimizeMultiAgentV2.label'),
-    hintKey: L('additions.codexOptimizeMultiAgentV2.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'optimize-multi-agent-v2'],
-  },
-  {
-    fieldId: 'codexOrphanDelegationCompatibility',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexOrphanDelegationCompatibility.label'),
-    hintKey: L('additions.codexOrphanDelegationCompatibility.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'orphan-delegation-compatibility'],
-  },
-  {
-    fieldId: 'codexResponseSteering',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexResponseSteering.label'),
-    hintKey: L('additions.codexResponseSteering.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'response-steering'],
-  },
-  {
-    fieldId: 'antigravityConnectionPoolEnabled',
-    sectionId: 'advanced',
-    labelKey: L('additions.antigravityConnectionPoolEnabled.label'),
-    hintKey: L('additions.antigravityConnectionPoolEnabled.hint'),
-    yamlKeys: ['oauth', 'providers', 'antigravity', 'connection-pool', 'enabled'],
-  },
-  {
-    fieldId: 'antigravityConnectionPoolIdleTimeout',
-    sectionId: 'advanced',
-    labelKey: L('additions.antigravityConnectionPoolIdleTimeout.label'),
-    hintKey: L('additions.antigravityConnectionPoolIdleTimeout.hint'),
-    yamlKeys: ['oauth', 'providers', 'antigravity', 'connection-pool', 'idle-conn-timeout'],
-  },
-  {
-    fieldId: 'antigravityConnectionPoolMaxIdleConnsPerHost',
-    sectionId: 'advanced',
-    labelKey: L('additions.antigravityConnectionPoolMaxIdleConnsPerHost.label'),
-    hintKey: L('additions.antigravityConnectionPoolMaxIdleConnsPerHost.hint'),
-    yamlKeys: ['oauth', 'providers', 'antigravity', 'connection-pool', 'max-idle-conns-per-host'],
-  },
-  {
-    fieldId: 'xaiInjectXSearch',
-    sectionId: 'advanced',
-    labelKey: L('additions.xaiInjectXSearch.label'),
-    hintKey: L('additions.xaiInjectXSearch.hint'),
-    yamlKeys: ['oauth', 'providers', 'xai', 'inject-x-search'],
-  },
-  {
-    fieldId: 'codexLiveMediaRelayEnabled',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexLiveMediaRelayEnabled.label'),
-    hintKey: L('additions.codexLiveMediaRelayEnabled.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'live-media-relay', 'enabled'],
-  },
-  {
-    fieldId: 'codexLiveMediaRelayMaxSessions',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexLiveMediaRelayMaxSessions.label'),
-    hintKey: L('additions.codexLiveMediaRelayMaxSessions.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'live-media-relay', 'max-sessions'],
-  },
-  {
-    fieldId: 'codexLiveMediaRelayDisablePrivateRemoteIPs',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexLiveMediaRelayDisablePrivateRemoteIPs.label'),
-    hintKey: L('additions.codexLiveMediaRelayDisablePrivateRemoteIPs.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'live-media-relay', 'disable-private-remote-ips'],
-  },
-  {
-    fieldId: 'codexLiveMediaRelayPublicIP',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexLiveMediaRelayPublicIP.label'),
-    hintKey: L('additions.codexLiveMediaRelayPublicIP.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'live-media-relay', 'public-ip'],
-  },
-  {
-    fieldId: 'codexLiveMediaRelayUDPPortMin',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexLiveMediaRelayUDPPortMin.label'),
-    hintKey: L('additions.codexLiveMediaRelayUDPPortMin.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'live-media-relay', 'udp-port-min'],
-  },
-  {
-    fieldId: 'codexLiveMediaRelayUDPPortMax',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexLiveMediaRelayUDPPortMax.label'),
-    hintKey: L('additions.codexLiveMediaRelayUDPPortMax.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'live-media-relay', 'udp-port-max'],
-  },
-  {
-    fieldId: 'codexLiveMediaRelayICEServers',
-    sectionId: 'advanced',
-    labelKey: L('additions.codexLiveMediaRelayICEServers.label'),
-    hintKey: L('additions.codexLiveMediaRelayICEServers.hint'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'live-media-relay', 'ice-servers'],
-    keywords: ['stun', 'turn', 'urls', 'username', 'credential'],
-  },
+const field = (
+  fieldId: string,
+  sectionId: VisualSectionId,
+  label: string,
+  yamlPath: string,
+  extra: { qualifier?: string; hint?: string; keywords?: string[] } = {}
+): ConfigFieldSearchEntry => ({
+  fieldId,
+  sectionId,
+  labelKey: L(label),
+  ...(extra.qualifier && { qualifierKey: L(extra.qualifier) }),
+  ...(extra.hint && { hintKey: L(extra.hint) }),
+  yamlKeys: yamlPath.split('.'),
+  ...(extra.keywords && { keywords: extra.keywords }),
+});
 
-  // ── connectivity ──────────────────────────────────────────────────────────
-  {
-    fieldId: 'trustedProxies',
-    sectionId: 'connectivity',
-    labelKey: L('serverExtras.trustedProxies.label'),
-    hintKey: L('serverExtras.trustedProxies.hint'),
-    yamlKeys: ['server', 'trusted-proxies'],
-  },
-  {
-    fieldId: 'discoveryEnabled',
-    sectionId: 'connectivity',
-    labelKey: L('serverExtras.discoveryEnabled.label'),
-    hintKey: L('serverExtras.discoveryEnabled.hint'),
-    yamlKeys: ['server', 'discovery', 'enabled'],
-  },
-  {
-    fieldId: 'discoveryServiceName',
-    sectionId: 'connectivity',
-    labelKey: L('serverExtras.discoveryServiceName.label'),
-    hintKey: L('serverExtras.discoveryServiceName.hint'),
-    yamlKeys: ['server', 'discovery', 'service-name'],
-  },
-  {
-    fieldId: 'discoveryServiceType',
-    sectionId: 'connectivity',
-    labelKey: L('serverExtras.discoveryServiceType.label'),
-    hintKey: L('serverExtras.discoveryServiceType.hint'),
-    yamlKeys: ['server', 'discovery', 'service-type'],
-  },
-  {
-    fieldId: 'discoverySubtypes',
-    sectionId: 'connectivity',
-    labelKey: L('serverExtras.discoverySubtypes.label'),
-    hintKey: L('serverExtras.discoverySubtypes.hint'),
-    yamlKeys: ['server', 'discovery', 'subtypes'],
-  },
-  {
-    fieldId: 'discoveryInterfacesInclude',
-    sectionId: 'connectivity',
-    labelKey: L('serverExtras.discoveryInterfacesInclude.label'),
-    hintKey: L('serverExtras.discoveryInterfacesInclude.hint'),
-    yamlKeys: ['server', 'discovery', 'interfaces', 'include'],
-  },
-  {
-    fieldId: 'discoveryInterfacesExclude',
-    sectionId: 'connectivity',
-    labelKey: L('serverExtras.discoveryInterfacesExclude.label'),
-    hintKey: L('serverExtras.discoveryInterfacesExclude.hint'),
-    yamlKeys: ['server', 'discovery', 'interfaces', 'exclude'],
-  },
-  {
-    fieldId: 'discoveryAuthRequired',
-    sectionId: 'connectivity',
-    labelKey: L('serverExtras.discoveryAuthRequired.label'),
-    hintKey: L('serverExtras.discoveryAuthRequired.hint'),
-    yamlKeys: ['server', 'discovery', 'auth-required'],
-  },
-  {
-    fieldId: 'discoveryAdvertiseManagement',
-    sectionId: 'connectivity',
-    labelKey: L('serverExtras.discoveryAdvertiseManagement.label'),
-    hintKey: L('serverExtras.discoveryAdvertiseManagement.hint'),
-    yamlKeys: ['server', 'discovery', 'advertise-management'],
-  },
-  {
-    fieldId: 'host',
-    sectionId: 'connectivity',
-    labelKey: L('sections.server.host'),
-    yamlKeys: ['server', 'host'],
-  },
-  {
-    fieldId: 'port',
-    sectionId: 'connectivity',
-    labelKey: L('sections.server.port'),
-    yamlKeys: ['server', 'port'],
-  },
-  {
-    fieldId: 'authDir',
-    sectionId: 'connectivity',
-    labelKey: L('sections.auth.auth_dir'),
-    hintKey: L('sections.auth.auth_dir_hint'),
-    yamlKeys: ['oauth', 'auth-dir'],
-  },
-  {
-    fieldId: 'apiKeys',
-    sectionId: 'connectivity',
-    labelKey: L('api_keys.label'),
-    yamlKeys: ['access', 'api-keys'],
+/** Fields whose id, YAML path and translations all follow from the table that reads them. */
+const fromTable = (
+  fields: ReadonlyArray<{ key: string; path: readonly string[] }>,
+  sectionOf: (path: readonly string[]) => VisualSectionId,
+  group: string
+) =>
+  fields.map(({ key, path }) =>
+    field(key, sectionOf(path), `${group}.${key}.label`, path.join('.'), {
+      hint: `${group}.${key}.hint`,
+    })
+  );
+
+export const CONFIG_FIELD_SEARCH_INDEX: ConfigFieldSearchEntry[] = [
+  ...fromTable(ADDITION_FIELDS, ([top]) => (top === 'oauth' ? 'advanced' : 'network'), 'additions'),
+  field(
+    'codexLiveMediaRelayICEServers',
+    'advanced',
+    'additions.codexLiveMediaRelayICEServers.label',
+    'oauth.providers.codex.live-media-relay.ice-servers',
+    {
+      hint: 'additions.codexLiveMediaRelayICEServers.hint',
+      keywords: ['stun', 'turn', 'urls', 'username', 'credential'],
+    }
+  ),
+  ...fromTable(SERVER_FIELDS, () => 'connectivity', 'serverExtras'),
+  // connectivity
+  field('host', 'connectivity', 'sections.server.host', 'server.host'),
+  field('port', 'connectivity', 'sections.server.port', 'server.port'),
+  field('authDir', 'connectivity', 'sections.auth.auth_dir', 'oauth.auth-dir', {
+    hint: 'sections.auth.auth_dir_hint',
+  }),
+  field('apiKeys', 'connectivity', 'api_keys.label', 'access.api-keys', {
     keywords: ['api key', 'apikey', 'token'],
-  },
-  {
-    fieldId: 'tlsEnable',
-    sectionId: 'connectivity',
-    labelKey: L('sections.tls.enable'),
-    hintKey: L('sections.tls.enable_desc'),
-    yamlKeys: ['server', 'tls'],
+  }),
+  field('tlsEnable', 'connectivity', 'sections.tls.enable', 'server.tls', {
+    hint: 'sections.tls.enable_desc',
     keywords: ['tls', 'ssl', 'https'],
-  },
-  {
-    fieldId: 'tlsCert',
-    sectionId: 'connectivity',
-    labelKey: L('sections.tls.cert'),
-    yamlKeys: ['server', 'tls', 'cert'],
+  }),
+  field('tlsCert', 'connectivity', 'sections.tls.cert', 'server.tls.cert', {
     keywords: ['tls', 'ssl', 'certificate'],
-  },
-  {
-    fieldId: 'tlsKey',
-    sectionId: 'connectivity',
-    labelKey: L('sections.tls.key'),
-    yamlKeys: ['server', 'tls', 'key'],
+  }),
+  field('tlsKey', 'connectivity', 'sections.tls.key', 'server.tls.key', {
     keywords: ['tls', 'ssl', 'private key'],
-  },
-  {
-    fieldId: 'rmAllowRemote',
-    sectionId: 'connectivity',
-    labelKey: L('sections.remote.allow_remote'),
-    hintKey: L('sections.remote.allow_remote_desc'),
-    yamlKeys: ['management', 'allow-remote'],
-  },
-  {
-    fieldId: 'rmDisableControlPanel',
-    sectionId: 'connectivity',
-    labelKey: L('sections.remote.disable_panel'),
-    yamlKeys: ['management', 'disable-control-panel'],
-  },
-  {
-    fieldId: 'rmDisableAutoUpdatePanel',
-    sectionId: 'connectivity',
-    labelKey: L('sections.remote.disable_auto_update_panel'),
-    yamlKeys: ['management', 'disable-auto-update-panel'],
-  },
-  {
-    fieldId: 'rmSecretKey',
-    sectionId: 'connectivity',
-    labelKey: L('sections.remote.secret_key'),
-    yamlKeys: ['management', 'secret-key'],
-  },
-  {
-    fieldId: 'rmPanelRepo',
-    sectionId: 'connectivity',
-    labelKey: L('sections.remote.panel_repo'),
-    yamlKeys: ['management', 'panel-github-repository'],
-  },
-  // ── network ───────────────────────────────────────────────────────────────
-  {
-    fieldId: 'proxyUrl',
-    sectionId: 'network',
-    labelKey: L('sections.network.proxy_url'),
-    yamlKeys: ['requests', 'proxy-url'],
-  },
-  {
-    fieldId: 'requestRetry',
-    sectionId: 'network',
-    labelKey: L('sections.network.request_retry'),
-    yamlKeys: ['routing', 'retry', 'request-retry'],
-  },
-  {
-    fieldId: 'maxRetryCredentials',
-    sectionId: 'network',
-    labelKey: L('sections.network.max_retry_credentials'),
-    hintKey: L('sections.network.max_retry_credentials_hint'),
-    yamlKeys: ['routing', 'retry', 'max-retry-credentials'],
-  },
-  {
-    fieldId: 'maxRetryInterval',
-    sectionId: 'network',
-    labelKey: L('sections.network.max_retry_interval'),
-    hintKey: L('sections.network.max_retry_interval_hint'),
-    yamlKeys: ['routing', 'retry', 'max-retry-interval'],
-  },
-  {
-    fieldId: 'authAutoRefreshWorkers',
-    sectionId: 'network',
-    labelKey: L('sections.network.auth_auto_refresh_workers'),
-    hintKey: L('sections.network.auth_auto_refresh_workers_hint'),
-    yamlKeys: ['oauth', 'auth-auto-refresh-workers'],
-  },
-  {
-    fieldId: 'routingStrategy',
-    sectionId: 'network',
-    labelKey: L('sections.network.routing_strategy'),
-    hintKey: L('sections.network.routing_strategy_hint'),
-    yamlKeys: ['routing', 'strategy'],
+  }),
+  field(
+    'rmAllowRemote',
+    'connectivity',
+    'sections.remote.allow_remote',
+    'management.allow-remote',
+    { hint: 'sections.remote.allow_remote_desc' }
+  ),
+  field(
+    'rmDisableControlPanel',
+    'connectivity',
+    'sections.remote.disable_panel',
+    'management.disable-control-panel'
+  ),
+  field(
+    'rmDisableAutoUpdatePanel',
+    'connectivity',
+    'sections.remote.disable_auto_update_panel',
+    'management.disable-auto-update-panel'
+  ),
+  field('rmSecretKey', 'connectivity', 'sections.remote.secret_key', 'management.secret-key'),
+  field(
+    'rmPanelRepo',
+    'connectivity',
+    'sections.remote.panel_repo',
+    'management.panel-github-repository'
+  ),
+  // network
+  field('proxyUrl', 'network', 'sections.network.proxy_url', 'requests.proxy-url'),
+  field('requestRetry', 'network', 'sections.network.request_retry', 'routing.retry.request-retry'),
+  field(
+    'maxRetryCredentials',
+    'network',
+    'sections.network.max_retry_credentials',
+    'routing.retry.max-retry-credentials',
+    { hint: 'sections.network.max_retry_credentials_hint' }
+  ),
+  field(
+    'maxRetryInterval',
+    'network',
+    'sections.network.max_retry_interval',
+    'routing.retry.max-retry-interval',
+    { hint: 'sections.network.max_retry_interval_hint' }
+  ),
+  field(
+    'authAutoRefreshWorkers',
+    'network',
+    'sections.network.auth_auto_refresh_workers',
+    'oauth.auth-auto-refresh-workers',
+    { hint: 'sections.network.auth_auto_refresh_workers_hint' }
+  ),
+  field('routingStrategy', 'network', 'sections.network.routing_strategy', 'routing.strategy', {
+    hint: 'sections.network.routing_strategy_hint',
     keywords: ['round-robin', 'weighted-round-robin', 'wrr', 'fill-first', 'expiring-first'],
-  },
-  {
-    fieldId: 'disableImageGeneration',
-    sectionId: 'network',
-    labelKey: L('sections.network.disable_image_generation'),
-    hintKey: L('sections.network.disable_image_generation_hint'),
-    yamlKeys: ['multimedia', 'disable-image-generation'],
-    keywords: ['false', 'true', 'chat', 'passthrough'],
-  },
-  {
-    fieldId: 'gptImage2BaseModel',
-    sectionId: 'network',
-    labelKey: L('sections.network.gpt_image_2_base_model'),
-    hintKey: L('sections.network.gpt_image_2_base_model_hint'),
-    yamlKeys: ['multimedia', 'gpt-image-2-base-model'],
-  },
-  {
-    fieldId: 'routingSessionAffinityTTL',
-    sectionId: 'network',
-    labelKey: L('sections.network.session_affinity_ttl'),
-    yamlKeys: ['routing', 'session-affinity-ttl'],
-  },
-  {
-    fieldId: 'forceModelPrefix',
-    sectionId: 'network',
-    labelKey: L('sections.network.force_model_prefix'),
-    hintKey: L('sections.network.force_model_prefix_desc'),
-    yamlKeys: ['routing', 'force-model-prefix'],
-  },
-  {
-    fieldId: 'passthroughHeaders',
-    sectionId: 'network',
-    labelKey: L('sections.network.passthrough_headers'),
-    hintKey: L('sections.network.passthrough_headers_desc'),
-    yamlKeys: ['requests', 'passthrough-headers'],
-  },
-  {
-    fieldId: 'disableCooling',
-    sectionId: 'network',
-    labelKey: L('sections.network.disable_cooling'),
-    hintKey: L('sections.network.disable_cooling_desc'),
-    yamlKeys: ['routing', 'cooldown', 'disable-cooling'],
-  },
-  {
-    fieldId: 'routingSessionAffinity',
-    sectionId: 'network',
-    labelKey: L('sections.network.session_affinity'),
-    yamlKeys: ['routing', 'session-affinity'],
-  },
-  {
-    fieldId: 'wsAuth',
-    sectionId: 'network',
-    labelKey: L('sections.network.ws_auth'),
-    hintKey: L('sections.network.ws_auth_desc'),
-    yamlKeys: ['oauth', 'providers', 'aistudio', 'ws-auth'],
+  }),
+  field(
+    'disableImageGeneration',
+    'network',
+    'sections.network.disable_image_generation',
+    'multimedia.disable-image-generation',
+    {
+      hint: 'sections.network.disable_image_generation_hint',
+      keywords: ['false', 'true', 'chat', 'passthrough'],
+    }
+  ),
+  field(
+    'gptImage2BaseModel',
+    'network',
+    'sections.network.gpt_image_2_base_model',
+    'multimedia.gpt-image-2-base-model',
+    { hint: 'sections.network.gpt_image_2_base_model_hint' }
+  ),
+  field(
+    'routingSessionAffinityTTL',
+    'network',
+    'sections.network.session_affinity_ttl',
+    'routing.session-affinity-ttl'
+  ),
+  field(
+    'forceModelPrefix',
+    'network',
+    'sections.network.force_model_prefix',
+    'routing.force-model-prefix',
+    { hint: 'sections.network.force_model_prefix_desc' }
+  ),
+  field(
+    'passthroughHeaders',
+    'network',
+    'sections.network.passthrough_headers',
+    'requests.passthrough-headers',
+    { hint: 'sections.network.passthrough_headers_desc' }
+  ),
+  field(
+    'disableCooling',
+    'network',
+    'sections.network.disable_cooling',
+    'routing.cooldown.disable-cooling',
+    { hint: 'sections.network.disable_cooling_desc' }
+  ),
+  field(
+    'routingSessionAffinity',
+    'network',
+    'sections.network.session_affinity',
+    'routing.session-affinity'
+  ),
+  field('wsAuth', 'network', 'sections.network.ws_auth', 'oauth.providers.aistudio.ws-auth', {
+    hint: 'sections.network.ws_auth_desc',
     keywords: ['websocket'],
-  },
-  // ── logging ───────────────────────────────────────────────────────────────
-  {
-    fieldId: 'debug',
-    sectionId: 'logging',
-    labelKey: L('sections.system.debug'),
-    hintKey: L('sections.system.debug_desc'),
-    yamlKeys: ['observability', 'logs', 'debug'],
-  },
-  {
-    fieldId: 'commercialMode',
-    sectionId: 'logging',
-    labelKey: L('sections.system.commercial_mode'),
-    hintKey: L('sections.system.commercial_mode_desc'),
-    yamlKeys: ['server', 'commercial-mode'],
-  },
-  {
-    fieldId: 'loggingToFile',
-    sectionId: 'logging',
-    labelKey: L('sections.system.logging_to_file'),
-    hintKey: L('sections.system.logging_to_file_desc'),
-    yamlKeys: ['observability', 'logs', 'logging-to-file'],
-  },
-  {
-    fieldId: 'logsMaxTotalSizeMb',
-    sectionId: 'logging',
-    labelKey: L('sections.system.logs_max_size'),
-    yamlKeys: ['observability', 'logs', 'logs-max-total-size-mb'],
-  },
-  {
-    fieldId: 'errorLogsMaxFiles',
-    sectionId: 'logging',
-    labelKey: L('sections.system.error_logs_max_files'),
-    yamlKeys: ['observability', 'logs', 'error-logs-max-files'],
-  },
-  {
-    fieldId: 'redisUsageQueueRetentionSeconds',
-    sectionId: 'logging',
-    labelKey: L('sections.system.redis_usage_retention'),
-    hintKey: L('sections.system.redis_usage_retention_hint'),
-    yamlKeys: ['observability', 'usage', 'redis-usage-queue-retention-seconds'],
-  },
-  {
-    fieldId: 'usageStatisticsEnabled',
-    sectionId: 'logging',
-    labelKey: L('sections.system.usage_statistics_enabled'),
-    hintKey: L('sections.system.usage_statistics_enabled_desc'),
-    yamlKeys: ['observability', 'usage', 'usage-statistics-enabled'],
-  },
-  // ── quota ─────────────────────────────────────────────────────────────────
-  {
-    fieldId: 'quotaSwitchProject',
-    sectionId: 'quota',
-    labelKey: L('sections.quota.switch_project'),
-    hintKey: L('sections.quota.switch_project_desc'),
-    yamlKeys: ['quota-exceeded', 'switch-project'],
-  },
-  {
-    fieldId: 'quotaSwitchPreviewModel',
-    sectionId: 'quota',
-    labelKey: L('sections.quota.switch_preview_model'),
-    hintKey: L('sections.quota.switch_preview_model_desc'),
-    yamlKeys: ['quota-exceeded', 'switch-preview-model'],
-  },
-  {
-    fieldId: 'quotaAntigravityCredits',
-    sectionId: 'quota',
-    labelKey: L('sections.quota.antigravity_credits'),
-    yamlKeys: ['oauth', 'providers', 'antigravity', 'antigravity-credits'],
-  },
-  // ── streaming ─────────────────────────────────────────────────────────────
-  {
-    fieldId: 'streamingKeepaliveSeconds',
-    sectionId: 'streaming',
-    labelKey: L('sections.streaming.keepalive_seconds'),
-    hintKey: L('sections.streaming.keepalive_hint'),
-    yamlKeys: ['requests', 'streaming', 'keepalive-seconds'],
-  },
-  {
-    fieldId: 'streamingBootstrapRetries',
-    sectionId: 'streaming',
-    labelKey: L('sections.streaming.bootstrap_retries'),
-    hintKey: L('sections.streaming.bootstrap_hint'),
-    yamlKeys: ['requests', 'streaming', 'bootstrap-retries'],
-  },
-  {
-    fieldId: 'streamingNonstreamKeepalive',
-    sectionId: 'streaming',
-    labelKey: L('sections.streaming.nonstream_keepalive'),
-    hintKey: L('sections.streaming.nonstream_keepalive_hint'),
-    yamlKeys: ['requests', 'nonstream-keepalive-interval'],
-  },
-  // ── advanced ──────────────────────────────────────────────────────────────
-  {
-    fieldId: 'pluginsEnabled',
-    sectionId: 'advanced',
-    labelKey: L('sections.system.plugins_enabled'),
-    hintKey: L('sections.system.plugins_enabled_desc'),
-    yamlKeys: ['plugins'],
-  },
-  {
-    fieldId: 'pluginStoreSources',
-    sectionId: 'advanced',
-    labelKey: L('sections.system.plugin_store_sources'),
-    hintKey: L('sections.system.plugin_store_sources_hint'),
-    yamlKeys: ['plugins', 'store-sources'],
-  },
-  {
-    fieldId: 'pluginStoreAuth',
-    sectionId: 'advanced',
-    labelKey: L('sections.system.plugin_store_auth'),
-    hintKey: L('sections.system.plugin_store_auth_hint'),
-    yamlKeys: ['plugins', 'store-auth'],
-  },
-  {
-    fieldId: 'antigravitySensitiveWords',
-    sectionId: 'advanced',
-    labelKey: L('sections.system.antigravity_sensitive_words'),
-    hintKey: L('sections.system.antigravity_sensitive_words_desc'),
-    yamlKeys: ['oauth', 'providers', 'antigravity', 'sensitive-words'],
-    keywords: ['antigravity', 'obfuscate', 'zero-width'],
-  },
-  {
-    fieldId: 'devinSensitiveWords',
-    sectionId: 'advanced',
-    labelKey: L('sections.system.devin_sensitive_words'),
-    hintKey: L('sections.system.devin_sensitive_words_desc'),
-    yamlKeys: ['oauth', 'providers', 'devin', 'sensitive-words'],
-    keywords: ['devin', 'system prompt', 'remove line', 'obfuscate', 'zero-width'],
-  },
-  {
-    fieldId: 'antigravitySignatureCacheEnabled',
-    sectionId: 'advanced',
-    labelKey: L('sections.system.antigravity_signature_cache'),
-    hintKey: L('sections.system.antigravity_signature_cache_desc'),
-    yamlKeys: ['oauth', 'providers', 'antigravity', 'signature-cache-enabled'],
-  },
-  {
-    fieldId: 'antigravitySignatureBypassStrict',
-    sectionId: 'advanced',
-    labelKey: L('sections.system.antigravity_signature_strict'),
-    hintKey: L('sections.system.antigravity_signature_strict_desc'),
-    yamlKeys: ['oauth', 'providers', 'antigravity', 'signature-bypass-strict'],
-  },
-  // Claude header defaults — qualifierKey disambiguates the shared "User-Agent" label.
-  {
-    fieldId: 'claudeHeaderUserAgent',
-    sectionId: 'advanced',
-    labelKey: L('sections.headers.user_agent'),
-    qualifierKey: L('sections.headers.claude_title'),
-    yamlKeys: ['oauth', 'providers', 'claude', 'header-defaults', 'user-agent'],
-    keywords: ['claude'],
-  },
-  {
-    fieldId: 'claudeHeaderPackageVersion',
-    sectionId: 'advanced',
-    labelKey: L('sections.headers.package_version'),
-    qualifierKey: L('sections.headers.claude_title'),
-    yamlKeys: ['oauth', 'providers', 'claude', 'header-defaults', 'package-version'],
-    keywords: ['claude'],
-  },
-  {
-    fieldId: 'claudeHeaderRuntimeVersion',
-    sectionId: 'advanced',
-    labelKey: L('sections.headers.runtime_version'),
-    qualifierKey: L('sections.headers.claude_title'),
-    yamlKeys: ['oauth', 'providers', 'claude', 'header-defaults', 'runtime-version'],
-    keywords: ['claude'],
-  },
-  {
-    fieldId: 'claudeHeaderOs',
-    sectionId: 'advanced',
-    labelKey: L('sections.headers.os'),
-    qualifierKey: L('sections.headers.claude_title'),
-    yamlKeys: ['oauth', 'providers', 'claude', 'header-defaults', 'os'],
-    keywords: ['claude'],
-  },
-  {
-    fieldId: 'claudeHeaderArch',
-    sectionId: 'advanced',
-    labelKey: L('sections.headers.arch'),
-    qualifierKey: L('sections.headers.claude_title'),
-    yamlKeys: ['oauth', 'providers', 'claude', 'header-defaults', 'arch'],
-    keywords: ['claude'],
-  },
-  {
-    fieldId: 'claudeHeaderTimeout',
-    sectionId: 'advanced',
-    labelKey: L('sections.headers.timeout'),
-    qualifierKey: L('sections.headers.claude_title'),
-    yamlKeys: ['oauth', 'providers', 'claude', 'header-defaults', 'timeout'],
-    keywords: ['claude'],
-  },
-  {
-    fieldId: 'claudeHeaderStabilizeDeviceProfile',
-    sectionId: 'advanced',
-    labelKey: L('sections.headers.stabilize_device'),
-    qualifierKey: L('sections.headers.claude_title'),
-    hintKey: L('sections.headers.stabilize_device_desc'),
-    yamlKeys: ['oauth', 'providers', 'claude', 'header-defaults', 'stabilize-device-profile'],
-    keywords: ['claude'],
-  },
-  // Codex header defaults.
-  {
-    fieldId: 'codexHeaderUserAgent',
-    sectionId: 'advanced',
-    labelKey: L('sections.headers.user_agent'),
-    qualifierKey: L('sections.headers.codex_title'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'header-defaults', 'user-agent'],
-    keywords: ['codex'],
-  },
-  {
-    fieldId: 'codexHeaderBetaFeatures',
-    sectionId: 'advanced',
-    labelKey: L('sections.headers.beta_features'),
-    qualifierKey: L('sections.headers.codex_title'),
-    yamlKeys: ['oauth', 'providers', 'codex', 'header-defaults', 'beta-features'],
-    keywords: ['codex'],
-  },
-  // ── payload (coarse: one entry per rule group) ──────────────────────────────
-  {
-    fieldId: 'payloadDefaultRules',
-    yamlKeys: ['requests', 'payload', 'default'],
-    sectionId: 'payload',
-    labelKey: L('sections.payload.default_rules'),
-    hintKey: L('sections.payload.default_rules_desc'),
-    keywords: ['payload', 'rule'],
-  },
-  {
-    fieldId: 'payloadDefaultRawRules',
-    yamlKeys: ['requests', 'payload', 'default-raw'],
-    sectionId: 'payload',
-    labelKey: L('sections.payload.default_raw_rules'),
-    hintKey: L('sections.payload.default_raw_rules_desc'),
-    keywords: ['payload', 'rule', 'json'],
-  },
-  {
-    fieldId: 'payloadOverrideRules',
-    yamlKeys: ['requests', 'payload', 'override'],
-    sectionId: 'payload',
-    labelKey: L('sections.payload.override_rules'),
-    hintKey: L('sections.payload.override_rules_desc'),
-    keywords: ['payload', 'rule'],
-  },
-  {
-    fieldId: 'payloadOverrideRawRules',
-    yamlKeys: ['requests', 'payload', 'override-raw'],
-    sectionId: 'payload',
-    labelKey: L('sections.payload.override_raw_rules'),
-    hintKey: L('sections.payload.override_raw_rules_desc'),
-    keywords: ['payload', 'rule', 'json'],
-  },
-  {
-    fieldId: 'payloadFilterRules',
-    yamlKeys: ['requests', 'payload', 'filter'],
-    sectionId: 'payload',
-    labelKey: L('sections.payload.filter_rules'),
-    hintKey: L('sections.payload.filter_rules_desc'),
-    keywords: ['payload', 'rule', 'filter'],
-  },
+  }),
+  // logging
+  field('debug', 'logging', 'sections.system.debug', 'observability.logs.debug', {
+    hint: 'sections.system.debug_desc',
+  }),
+  field('commercialMode', 'logging', 'sections.system.commercial_mode', 'server.commercial-mode', {
+    hint: 'sections.system.commercial_mode_desc',
+  }),
+  field(
+    'loggingToFile',
+    'logging',
+    'sections.system.logging_to_file',
+    'observability.logs.logging-to-file',
+    { hint: 'sections.system.logging_to_file_desc' }
+  ),
+  field(
+    'logsMaxTotalSizeMb',
+    'logging',
+    'sections.system.logs_max_size',
+    'observability.logs.logs-max-total-size-mb'
+  ),
+  field(
+    'errorLogsMaxFiles',
+    'logging',
+    'sections.system.error_logs_max_files',
+    'observability.logs.error-logs-max-files'
+  ),
+  field(
+    'redisUsageQueueRetentionSeconds',
+    'logging',
+    'sections.system.redis_usage_retention',
+    'observability.usage.redis-usage-queue-retention-seconds',
+    { hint: 'sections.system.redis_usage_retention_hint' }
+  ),
+  field(
+    'usageStatisticsEnabled',
+    'logging',
+    'sections.system.usage_statistics_enabled',
+    'observability.usage.usage-statistics-enabled',
+    { hint: 'sections.system.usage_statistics_enabled_desc' }
+  ),
+  // quota
+  field(
+    'quotaSwitchProject',
+    'quota',
+    'sections.quota.switch_project',
+    'quota-exceeded.switch-project',
+    { hint: 'sections.quota.switch_project_desc' }
+  ),
+  field(
+    'quotaSwitchPreviewModel',
+    'quota',
+    'sections.quota.switch_preview_model',
+    'quota-exceeded.switch-preview-model',
+    { hint: 'sections.quota.switch_preview_model_desc' }
+  ),
+  field(
+    'quotaAntigravityCredits',
+    'quota',
+    'sections.quota.antigravity_credits',
+    'oauth.providers.antigravity.antigravity-credits'
+  ),
+  // streaming
+  field(
+    'streamingKeepaliveSeconds',
+    'streaming',
+    'sections.streaming.keepalive_seconds',
+    'requests.streaming.keepalive-seconds',
+    { hint: 'sections.streaming.keepalive_hint' }
+  ),
+  field(
+    'streamingBootstrapRetries',
+    'streaming',
+    'sections.streaming.bootstrap_retries',
+    'requests.streaming.bootstrap-retries',
+    { hint: 'sections.streaming.bootstrap_hint' }
+  ),
+  field(
+    'streamingNonstreamKeepalive',
+    'streaming',
+    'sections.streaming.nonstream_keepalive',
+    'requests.nonstream-keepalive-interval',
+    { hint: 'sections.streaming.nonstream_keepalive_hint' }
+  ),
+  // advanced
+  field('pluginsEnabled', 'advanced', 'sections.system.plugins_enabled', 'plugins', {
+    hint: 'sections.system.plugins_enabled_desc',
+  }),
+  field(
+    'pluginStoreSources',
+    'advanced',
+    'sections.system.plugin_store_sources',
+    'plugins.store-sources',
+    { hint: 'sections.system.plugin_store_sources_hint' }
+  ),
+  field('pluginStoreAuth', 'advanced', 'sections.system.plugin_store_auth', 'plugins.store-auth', {
+    hint: 'sections.system.plugin_store_auth_hint',
+  }),
+  field(
+    'antigravitySensitiveWords',
+    'advanced',
+    'sections.system.antigravity_sensitive_words',
+    'oauth.providers.antigravity.sensitive-words',
+    {
+      hint: 'sections.system.antigravity_sensitive_words_desc',
+      keywords: ['antigravity', 'obfuscate', 'zero-width'],
+    }
+  ),
+  field(
+    'devinSensitiveWords',
+    'advanced',
+    'sections.system.devin_sensitive_words',
+    'oauth.providers.devin.sensitive-words',
+    {
+      hint: 'sections.system.devin_sensitive_words_desc',
+      keywords: ['devin', 'system prompt', 'remove line', 'obfuscate', 'zero-width'],
+    }
+  ),
+  field(
+    'antigravitySignatureCacheEnabled',
+    'advanced',
+    'sections.system.antigravity_signature_cache',
+    'oauth.providers.antigravity.signature-cache-enabled',
+    { hint: 'sections.system.antigravity_signature_cache_desc' }
+  ),
+  field(
+    'antigravitySignatureBypassStrict',
+    'advanced',
+    'sections.system.antigravity_signature_strict',
+    'oauth.providers.antigravity.signature-bypass-strict',
+    { hint: 'sections.system.antigravity_signature_strict_desc' }
+  ),
+  field(
+    'claudeHeaderUserAgent',
+    'advanced',
+    'sections.headers.user_agent',
+    'oauth.providers.claude.header-defaults.user-agent',
+    { qualifier: 'sections.headers.claude_title', keywords: ['claude'] }
+  ),
+  field(
+    'claudeHeaderPackageVersion',
+    'advanced',
+    'sections.headers.package_version',
+    'oauth.providers.claude.header-defaults.package-version',
+    { qualifier: 'sections.headers.claude_title', keywords: ['claude'] }
+  ),
+  field(
+    'claudeHeaderRuntimeVersion',
+    'advanced',
+    'sections.headers.runtime_version',
+    'oauth.providers.claude.header-defaults.runtime-version',
+    { qualifier: 'sections.headers.claude_title', keywords: ['claude'] }
+  ),
+  field(
+    'claudeHeaderOs',
+    'advanced',
+    'sections.headers.os',
+    'oauth.providers.claude.header-defaults.os',
+    { qualifier: 'sections.headers.claude_title', keywords: ['claude'] }
+  ),
+  field(
+    'claudeHeaderArch',
+    'advanced',
+    'sections.headers.arch',
+    'oauth.providers.claude.header-defaults.arch',
+    { qualifier: 'sections.headers.claude_title', keywords: ['claude'] }
+  ),
+  field(
+    'claudeHeaderTimeout',
+    'advanced',
+    'sections.headers.timeout',
+    'oauth.providers.claude.header-defaults.timeout',
+    { qualifier: 'sections.headers.claude_title', keywords: ['claude'] }
+  ),
+  field(
+    'claudeHeaderStabilizeDeviceProfile',
+    'advanced',
+    'sections.headers.stabilize_device',
+    'oauth.providers.claude.header-defaults.stabilize-device-profile',
+    {
+      qualifier: 'sections.headers.claude_title',
+      hint: 'sections.headers.stabilize_device_desc',
+      keywords: ['claude'],
+    }
+  ),
+  field(
+    'codexHeaderUserAgent',
+    'advanced',
+    'sections.headers.user_agent',
+    'oauth.providers.codex.header-defaults.user-agent',
+    { qualifier: 'sections.headers.codex_title', keywords: ['codex'] }
+  ),
+  field(
+    'codexHeaderBetaFeatures',
+    'advanced',
+    'sections.headers.beta_features',
+    'oauth.providers.codex.header-defaults.beta-features',
+    { qualifier: 'sections.headers.codex_title', keywords: ['codex'] }
+  ),
+  // payload
+  field(
+    'payloadDefaultRules',
+    'payload',
+    'sections.payload.default_rules',
+    'requests.payload.default',
+    { hint: 'sections.payload.default_rules_desc', keywords: ['payload', 'rule'] }
+  ),
+  field(
+    'payloadDefaultRawRules',
+    'payload',
+    'sections.payload.default_raw_rules',
+    'requests.payload.default-raw',
+    { hint: 'sections.payload.default_raw_rules_desc', keywords: ['payload', 'rule', 'json'] }
+  ),
+  field(
+    'payloadOverrideRules',
+    'payload',
+    'sections.payload.override_rules',
+    'requests.payload.override',
+    { hint: 'sections.payload.override_rules_desc', keywords: ['payload', 'rule'] }
+  ),
+  field(
+    'payloadOverrideRawRules',
+    'payload',
+    'sections.payload.override_raw_rules',
+    'requests.payload.override-raw',
+    { hint: 'sections.payload.override_raw_rules_desc', keywords: ['payload', 'rule', 'json'] }
+  ),
+  field(
+    'payloadFilterRules',
+    'payload',
+    'sections.payload.filter_rules',
+    'requests.payload.filter',
+    { hint: 'sections.payload.filter_rules_desc', keywords: ['payload', 'rule', 'filter'] }
+  ),
 ];
 
 const MAX_RESULTS = 8;

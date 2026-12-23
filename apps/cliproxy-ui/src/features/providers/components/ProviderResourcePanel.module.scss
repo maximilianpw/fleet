@@ -1,5 +1,6 @@
 @use '../../../styles/mixins' as *;
 @use '../../../styles/variables' as *;
+@use '../../../styles/shared' as *;
 
 .panel {
   background: var(--bg-primary);
@@ -68,25 +69,7 @@
   }
 }
 
-.logoThemeDark {
-  display: none;
-
-  [data-theme='dark'] & {
-    display: block;
-  }
-}
-
-.logoThemeLight {
-  [data-theme='dark'] & {
-    display: none;
-  }
-}
-
-.logoInvertOnDark {
-  [data-theme='dark'] & {
-    filter: invert(1) hue-rotate(180deg);
-  }
-}
+@include themed-logo;
 
 .title {
   font-size: 22px;
@@ -185,4 +168,3 @@
     opacity: 0.6;
   }
 }
-

@@ -1,5 +1,6 @@
 @use '../../../styles/mixins' as *;
 @use '../../../styles/variables' as *;
+@use '../../../styles/shared' as *;
 
 .stack {
   display: flex;
@@ -101,25 +102,7 @@
   }
 }
 
-.logoThemeDark {
-  display: none;
-
-  [data-theme='dark'] & {
-    display: block;
-  }
-}
-
-.logoThemeLight {
-  [data-theme='dark'] & {
-    display: none;
-  }
-}
-
-.logoInvertOnDark {
-  [data-theme='dark'] & {
-    filter: invert(1) hue-rotate(180deg);
-  }
-}
+@include themed-logo;
 
 .itemText {
   display: flex;

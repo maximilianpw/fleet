@@ -8,134 +8,88 @@ import type {
 import { assertConfigListsUnchanged } from '@/services/api/configPatch';
 import { readConfigBoolean } from './visualConfigBoolean';
 
+const field = <K extends keyof VisualConfigValues, T extends 'boolean' | 'integer' | 'string'>(
+  key: K,
+  path: string,
+  kind: T
+) => ({ key, path: path.split('.'), kind });
+
 // Source: backend config_v8.go/config_types.go; provider paths are OAuth-only.
 export const ADDITION_FIELDS = [
-  {
-    key: 'routingSessionAffinitySubagents',
-    path: 'routing.session-affinity-subagents'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'saveCooldownStatus',
-    path: 'routing.cooldown.save-cooldown-status'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'transientErrorCooldownSeconds',
-    path: 'routing.cooldown.transient-error-cooldown-seconds'.split('.'),
-    kind: 'integer',
-  },
-  {
-    key: 'videoResultAuthCacheTTL',
-    path: 'multimedia.video-result-auth-cache-ttl'.split('.'),
-    kind: 'string',
-  },
-  {
-    key: 'claudeHeaderTimezone',
-    path: 'oauth.providers.claude.header-defaults.timezone'.split('.'),
-    kind: 'string',
-  },
-  {
-    key: 'claudeModelLevelCooling',
-    path: 'oauth.providers.claude.model-level-cooling'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'claudeDisableCloakMode',
-    path: 'oauth.providers.claude.disable-claude-cloak-mode'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'claudeCodeDisableCloakingModelList',
-    path: 'oauth.providers.claude.claude-code.disable-cloaking-model-list'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'codexDisableCloaking',
-    path: 'oauth.providers.codex.disable-codex-cloaking'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'codexModelLevelCooling',
-    path: 'oauth.providers.codex.model-level-cooling'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'codexStreamBootstrapBuffering',
-    path: 'oauth.providers.codex.stream-bootstrap-buffering'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'codexStreamBootstrapTimeout',
-    path: 'oauth.providers.codex.stream-bootstrap-timeout'.split('.'),
-    kind: 'string',
-  },
-  {
-    key: 'codexOptimizeMultiAgentV2',
-    path: 'oauth.providers.codex.optimize-multi-agent-v2'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'codexOrphanDelegationCompatibility',
-    path: 'oauth.providers.codex.orphan-delegation-compatibility'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'codexResponseSteering',
-    path: 'oauth.providers.codex.response-steering'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'antigravityConnectionPoolEnabled',
-    path: 'oauth.providers.antigravity.connection-pool.enabled'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'antigravityConnectionPoolIdleTimeout',
-    path: 'oauth.providers.antigravity.connection-pool.idle-conn-timeout'.split('.'),
-    kind: 'string',
-  },
-  {
-    key: 'antigravityConnectionPoolMaxIdleConnsPerHost',
-    path: 'oauth.providers.antigravity.connection-pool.max-idle-conns-per-host'.split('.'),
-    kind: 'integer',
-  },
-  {
-    key: 'xaiInjectXSearch',
-    path: 'oauth.providers.xai.inject-x-search'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'codexLiveMediaRelayEnabled',
-    path: 'oauth.providers.codex.live-media-relay.enabled'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'codexLiveMediaRelayMaxSessions',
-    path: 'oauth.providers.codex.live-media-relay.max-sessions'.split('.'),
-    kind: 'integer',
-  },
-  {
-    key: 'codexLiveMediaRelayDisablePrivateRemoteIPs',
-    path: 'oauth.providers.codex.live-media-relay.disable-private-remote-ips'.split('.'),
-    kind: 'boolean',
-  },
-  {
-    key: 'codexLiveMediaRelayPublicIP',
-    path: 'oauth.providers.codex.live-media-relay.public-ip'.split('.'),
-    kind: 'string',
-  },
-  {
-    key: 'codexLiveMediaRelayUDPPortMin',
-    path: 'oauth.providers.codex.live-media-relay.udp-port-min'.split('.'),
-    kind: 'integer',
-  },
-  {
-    key: 'codexLiveMediaRelayUDPPortMax',
-    path: 'oauth.providers.codex.live-media-relay.udp-port-max'.split('.'),
-    kind: 'integer',
-  },
-] as const;
+  field('routingSessionAffinitySubagents', 'routing.session-affinity-subagents', 'boolean'),
+  field('saveCooldownStatus', 'routing.cooldown.save-cooldown-status', 'boolean'),
+  field(
+    'transientErrorCooldownSeconds',
+    'routing.cooldown.transient-error-cooldown-seconds',
+    'integer'
+  ),
+  field('videoResultAuthCacheTTL', 'multimedia.video-result-auth-cache-ttl', 'string'),
+  field('claudeHeaderTimezone', 'oauth.providers.claude.header-defaults.timezone', 'string'),
+  field('claudeModelLevelCooling', 'oauth.providers.claude.model-level-cooling', 'boolean'),
+  field('claudeDisableCloakMode', 'oauth.providers.claude.disable-claude-cloak-mode', 'boolean'),
+  field(
+    'claudeCodeDisableCloakingModelList',
+    'oauth.providers.claude.claude-code.disable-cloaking-model-list',
+    'boolean'
+  ),
+  field('codexDisableCloaking', 'oauth.providers.codex.disable-codex-cloaking', 'boolean'),
+  field('codexModelLevelCooling', 'oauth.providers.codex.model-level-cooling', 'boolean'),
+  field(
+    'codexStreamBootstrapBuffering',
+    'oauth.providers.codex.stream-bootstrap-buffering',
+    'boolean'
+  ),
+  field('codexStreamBootstrapTimeout', 'oauth.providers.codex.stream-bootstrap-timeout', 'string'),
+  field('codexOptimizeMultiAgentV2', 'oauth.providers.codex.optimize-multi-agent-v2', 'boolean'),
+  field(
+    'codexOrphanDelegationCompatibility',
+    'oauth.providers.codex.orphan-delegation-compatibility',
+    'boolean'
+  ),
+  field('codexResponseSteering', 'oauth.providers.codex.response-steering', 'boolean'),
+  field(
+    'antigravityConnectionPoolEnabled',
+    'oauth.providers.antigravity.connection-pool.enabled',
+    'boolean'
+  ),
+  field(
+    'antigravityConnectionPoolIdleTimeout',
+    'oauth.providers.antigravity.connection-pool.idle-conn-timeout',
+    'string'
+  ),
+  field(
+    'antigravityConnectionPoolMaxIdleConnsPerHost',
+    'oauth.providers.antigravity.connection-pool.max-idle-conns-per-host',
+    'integer'
+  ),
+  field('xaiInjectXSearch', 'oauth.providers.xai.inject-x-search', 'boolean'),
+  field('codexLiveMediaRelayEnabled', 'oauth.providers.codex.live-media-relay.enabled', 'boolean'),
+  field(
+    'codexLiveMediaRelayMaxSessions',
+    'oauth.providers.codex.live-media-relay.max-sessions',
+    'integer'
+  ),
+  field(
+    'codexLiveMediaRelayDisablePrivateRemoteIPs',
+    'oauth.providers.codex.live-media-relay.disable-private-remote-ips',
+    'boolean'
+  ),
+  field(
+    'codexLiveMediaRelayPublicIP',
+    'oauth.providers.codex.live-media-relay.public-ip',
+    'string'
+  ),
+  field(
+    'codexLiveMediaRelayUDPPortMin',
+    'oauth.providers.codex.live-media-relay.udp-port-min',
+    'integer'
+  ),
+  field(
+    'codexLiveMediaRelayUDPPortMax',
+    'oauth.providers.codex.live-media-relay.udp-port-max',
+    'integer'
+  ),
+];
 export const ICE_KEY = 'codexLiveMediaRelayICEServers';
 export const ICE_PATH = ['oauth', 'providers', 'codex', 'live-media-relay', 'ice-servers'];
 type Doc = ReturnType<typeof parseDocument>;

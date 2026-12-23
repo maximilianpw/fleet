@@ -35,14 +35,6 @@
   color: var(--text-primary);
 }
 
-
-.subtitle {
-  margin: 0;
-  font-size: 14px;
-  color: var(--muted-foreground);
-  line-height: 1.5;
-}
-
 .actions {
   display: flex;
   flex-wrap: wrap;
@@ -131,12 +123,6 @@
   color: var(--primary-color);
 }
 
-.chipAmber {
-  border-color: var(--amber-30);
-  background: var(--amber-10);
-  color: var(--amber-text);
-}
-
 .spin {
   display: inline-flex;
   animation: pwc-spin 0.9s linear infinite;
@@ -155,4 +141,3 @@
     transform: rotate(360deg);
   }
 }
-

@@ -1,32 +1,10 @@
 @use '../../../styles/mixins' as *;
+@use '../../../styles/shared' as *;
 
 /* 额度页头部：与凭证库/仪表盘同语汇（紧排标题 / ▍mono 遥测 / 墨色药丸）。
  * meta 行遥测语义：已加载数是「活数据」（绿），需关注数走失败色，其余中性。 */
 
-.header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px 24px;
-  flex-wrap: wrap;
-}
-
-.copy {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 8px 18px;
-  min-width: 0;
-}
-
-.title {
-  margin: 0;
-  font-size: 24px;
-  line-height: 1.15;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: var(--text-primary);
-}
+@include page-heading;
 
 .meta {
   margin: 0;

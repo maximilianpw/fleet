@@ -96,69 +96,9 @@
   --bg-secondary: #ffffff;
   --bg-primary: #f4f4f4;
   --bg-tertiary: #e9e9e9;
-  --bg-hover: var(--bg-tertiary);
   --bg-quinary: #ffffff;
   --bg-error-light: rgba(198, 87, 70, 0.08);
-  --floating-surface: #ffffff;
   --floating-shadow: 0 12px 26px rgba(0, 0, 0, 0.12);
-
-  --text-primary: #171717;
-  --text-secondary: #525252;
-  --text-tertiary: #8a8a8a;
-  --text-quaternary: #b5b5b5;
-  --text-muted: var(--text-tertiary);
-
-  --border-color: #e5e5e5;
-  --border-secondary: var(--border-color);
-  --border-primary: #d4d4d4;
-  --border-hover: #c4c4c4;
-
-  --primary-color: #171717;
-  --primary-hover: #2b2b2b;
-  --primary-active: #3d3d3d;
-  --primary-contrast: #ffffff;
-
-  --success-color: #10b981;
-  --quota-medium-color: #e0aa14;
-  --warning-color: #c65746;
-  --error-color: #c65746;
-  --danger-color: var(--error-color);
-  --info-color: var(--primary-color);
-
-  --warning-bg: rgba(198, 87, 70, 0.12);
-  --warning-border: rgba(198, 87, 70, 0.35);
-  --warning-text: var(--warning-color);
-
-  --success-badge-bg: #d1fae5;
-  --success-badge-text: #065f46;
-  --success-badge-border: #6ee7b7;
-
-  --failure-badge-bg: rgba(198, 87, 70, 0.14);
-  --failure-badge-text: #8a3a30;
-  --failure-badge-border: rgba(198, 87, 70, 0.35);
-
-  --count-badge-bg: rgba(23, 23, 23, 0.08);
-  --count-badge-text: var(--primary-active);
-
-  --shadow: 0 1px 2px 0 rgb(0 0 0 / 0.08);
-  --shadow-lg: 0 10px 18px -3px rgb(0 0 0 / 0.1);
-
-  --radius-md: 8px;
-
-  // Workbench tokens (Home parity)
-  --primary-8: color-mix(in srgb, var(--primary-color) 8%, transparent);
-  --primary-10: color-mix(in srgb, var(--primary-color) 10%, transparent);
-  --primary-30: color-mix(in srgb, var(--primary-color) 30%, transparent);
-  --amber-color: #d97706;
-  --amber-text: #92400e;
-  --amber-10: color-mix(in srgb, var(--amber-color) 10%, transparent);
-  --amber-30: color-mix(in srgb, var(--amber-color) 30%, transparent);
-  --destructive-color: var(--error-color);
-  --destructive-10: color-mix(in srgb, var(--destructive-color) 10%, transparent);
-  --destructive-30: color-mix(in srgb, var(--destructive-color) 30%, transparent);
-  --muted-bg: var(--bg-tertiary);
-  --muted-foreground: var(--text-secondary);
-  --accent-bg: var(--bg-tertiary);
 }
 
 // 深色主题
@@ -176,10 +116,8 @@
   --text-secondary: #b4b4b4;
   --text-tertiary: #898989;
   --text-quaternary: #5c5c5c;
-  --text-muted: var(--text-tertiary);
 
   --border-color: #1d1d1d;
-  --border-secondary: var(--border-color);
   --border-primary: #2a2a2a;
   --border-hover: #3a3a3a;
 
@@ -188,12 +126,7 @@
   --primary-active: #cfcfcf;
   --primary-contrast: #0a0a0a;
 
-  --success-color: #10b981;
   --quota-medium-color: #ffd862;
-  --warning-color: #c65746;
-  --error-color: #c65746;
-  --danger-color: var(--error-color);
-  --info-color: var(--primary-color);
 
   --warning-bg: rgba(198, 87, 70, 0.22);
   --warning-border: rgba(198, 87, 70, 0.45);
@@ -208,27 +141,17 @@
   --failure-badge-border: rgba(198, 87, 70, 0.5);
 
   --count-badge-bg: rgba(245, 245, 245, 0.1);
-  --count-badge-text: var(--primary-active);
 
   --shadow: 0 1px 3px 0 rgb(0 0 0 / 0.3);
   --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.3);
 
-  --radius-md: 8px;
-
   // Workbench tokens (Home parity, deeper amber for dark)
-  --primary-8: color-mix(in srgb, var(--primary-color) 8%, transparent);
-  --primary-10: color-mix(in srgb, var(--primary-color) 10%, transparent);
-  --primary-30: color-mix(in srgb, var(--primary-color) 30%, transparent);
   --amber-color: #f59e0b;
   --amber-text: #fcd34d;
   --amber-10: color-mix(in srgb, var(--amber-color) 14%, transparent);
   --amber-30: color-mix(in srgb, var(--amber-color) 38%, transparent);
-  --destructive-color: var(--error-color);
   --destructive-10: color-mix(in srgb, var(--destructive-color) 14%, transparent);
   --destructive-30: color-mix(in srgb, var(--destructive-color) 38%, transparent);
-  --muted-bg: var(--bg-tertiary);
-  --muted-foreground: var(--text-secondary);
-  --accent-bg: var(--bg-tertiary);
 
   --glass-border: color-mix(in srgb, var(--border-color) 55%, transparent);
 

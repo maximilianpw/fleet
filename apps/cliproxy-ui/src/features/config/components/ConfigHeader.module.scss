@@ -1,45 +1,9 @@
 @use '../../../styles/mixins' as *;
+@use '../../../styles/shared' as *;
 
-.header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px 24px;
-  flex-wrap: wrap;
-}
+@include page-heading;
 
-.copy {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 8px 18px;
-  min-width: 0;
-}
-
-.title {
-  margin: 0;
-  font-size: 24px;
-  line-height: 1.15;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: var(--text-primary);
-}
-
-.meta {
-  margin: 0;
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-  font-size: 14px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-secondary);
-}
-
-.metaDot {
-  color: var(--text-quaternary);
-  user-select: none;
-}
+@include page-meta;
 
 .metaMuted {
   color: var(--text-secondary);
@@ -67,43 +31,7 @@
 }
 
 /* 次按钮：安静的文字链接 */
-.ghostAction {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 0;
-  cursor: pointer;
-  background: none;
-  color: var(--text-secondary);
-  border-radius: $radius-full;
-  padding: 10px 14px;
-  font-size: 13px;
-  font-weight: 550;
-  line-height: 1;
-  transition:
-    color var(--dur-hover, 200ms) var(--ease-out-strong, ease-out),
-    transform var(--dur-press, 160ms) var(--ease-out-strong, ease-out);
-
-  &:disabled {
-    cursor: not-allowed;
-    opacity: 0.55;
-  }
-
-  &:active:not(:disabled) {
-    transform: scale(0.97);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--primary-color);
-    outline-offset: 2px;
-  }
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .ghostAction:hover:not(:disabled) {
-    color: var(--text-primary);
-  }
-}
+@include ghost-action;
 
 .spinning {
   animation: config-header-spin 0.8s linear infinite;
