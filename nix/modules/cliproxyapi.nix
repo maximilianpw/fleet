@@ -15,6 +15,9 @@
     </config>
   '';
 in {
+  # NixOS 26.11 has a module with the same option names.
+  disabledModules = ["services/misc/cliproxyapi.nix"];
+
   options.services.cliproxyapi = {
     enable = mkEnableOption "the pinned CLIProxyAPI quota-statistics backend";
     package = mkOption {
