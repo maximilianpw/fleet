@@ -276,9 +276,9 @@ live launchctl, or signal existing user processes.
 
 Linux CI can evaluate Darwin Home Manager outputs with a placeholder package
 and must not build a Darwin package to do that. A Linux-only pass is not
-Darwin runtime verification. Until macOS package and launchd tests actually
-run, the cross-platform gate is BLOCKED. The Blood rewrite reopened this gate:
-on Linux its macOS code was only compiled, not linked or run.
+Darwin runtime verification. CI builds the package and
+runs its tests on macOS, where launchd is still a fake. Managed tunnels under
+real launchd are BLOCKED until someone checks them on a Mac.
 
 Installed cutover is a later approval. The runner changes LaunchAgent
 `ProgramArguments` and may restart existing jobs on activation. That is not

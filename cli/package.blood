@@ -1,6 +1,6 @@
 Package {
     name: "fleet"
-    version: "1.1.0"
+    version: "2.0.0"
     entry: "fleet.main"
     ffi: Ffi {}
     deps: [Dep { name: "toml", source: .Blood, caps: [] }]
