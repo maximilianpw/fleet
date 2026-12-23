@@ -13,7 +13,7 @@ environment:
 
 steps:
   - name: Check the CLI
-    command: nix develop --command blood check
+    command: nix develop --command bash -ec "blood pkg fetch; blood check"
   - name: Verify the management UI
     command: |
       nix shell --inputs-from . nixpkgs#nodejs_24 --command nix develop --command bash -ec '

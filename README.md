@@ -259,6 +259,7 @@ the CLI.
 Run these inside `nix develop`.
 
 ```sh
+blood pkg fetch
 blood check
 blood build fleet.main -o result-fleet
 FLEET_BIN=$PWD/result-fleet blood test cli tunnel-runner

@@ -35,6 +35,7 @@ From the repo root, inside `nix develop` (it provides Blood, a linker, fish,
 git and bun). Done means exit 0.
 
 ```sh
+blood pkg fetch
 blood check
 blood build fleet.main -o result-fleet
 FLEET_BIN=$PWD/result-fleet blood test cli tunnel-runner
