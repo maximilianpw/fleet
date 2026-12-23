@@ -29,18 +29,16 @@ in
     ldflags = ["-s" "-w" "-X main.Version=quota-${builtins.substring 0 7 revision}" "-X main.Commit=${revision}"];
     checkPhase = ''
       runHook preCheck
-      go test ./internal/quotastats ./internal/config ./internal/api/handlers/management ./internal/api
+      go test ./internal/config ./internal/api/handlers/management ./internal/api
       runHook postCheck
     '';
     postInstall = ''
       mv "$out/bin/server" "$out/bin/cli-proxy-api"
       ln -s cli-proxy-api "$out/bin/cliproxyapi"
-      install -Dm644 internal/quotastats/schema.sql "$out/share/cliproxyapi/quota-schema.sql"
-      install -Dm644 docs/quota-statistics.md "$out/share/doc/cliproxyapi/quota-statistics.md"
       install -Dm644 LICENSE "$out/share/licenses/cliproxyapi/LICENSE"
     '';
     meta = {
-      description = "CLIProxyAPI fork with ClickHouse quota statistics";
+      description = "CLIProxyAPI fork with expiring-first routing";
       homepage = "https://github.com/maximilianpw/CLIProxyAPI";
       license = lib.licenses.mit;
       mainProgram = "cli-proxy-api";

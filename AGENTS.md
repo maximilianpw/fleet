@@ -110,15 +110,14 @@ After changing `services/cliproxy-quota/bun.lock`, set the one hash in
 `nix/packages/cliproxy-quota.nix` to `lib.fakeHash` and rebuild to get the
 new value.
 
-Customized proxy backend and ClickHouse integration, on Linux:
+Customized proxy backend, on Linux:
 
 ```sh
 nix build path:$PWD#cliproxyapi path:$PWD#checks.x86_64-linux.cliproxyapi-nixos --no-link
 ```
 
 See [docs/cliproxyapi-nixos.md](docs/cliproxyapi-nixos.md) before changing backend
-pins, runtime config, auth-directory handling, or database initialization. The
-module reuses existing runtime credentials; host adoption and activation remain
+pins, runtime config or auth-directory handling. The module reuses existing runtime credentials; host adoption and activation remain
 in the consumer config. Never copy auth files or secret values into the store.
 
 `fleet --config PATH config validate` is the config bridge: exit 0 valid,

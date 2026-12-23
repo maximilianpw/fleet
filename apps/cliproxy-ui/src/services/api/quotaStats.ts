@@ -1,7 +1,6 @@
 import { apiClient } from './client';
 import { isRecord } from '@/utils/helpers';
 
-/** Management API boundary. ClickHouse credentials never enter the browser. */
 export type QuotaStatsPoint = { at: number; value: number };
 export type QuotaStatsSample = {
   at: number;

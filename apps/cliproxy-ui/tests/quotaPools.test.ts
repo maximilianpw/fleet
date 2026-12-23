@@ -49,11 +49,11 @@ describe('quota pool data contract', () => {
 
   test('unavailable management history rejects instead of fabricating a fallback', async () => {
     apiClient.get = (async () => {
-      throw new Error('ClickHouse unavailable');
+      throw new Error('history unavailable');
     }) as typeof apiClient.get;
     await expect(
       quotaStatsApi.read({ from: now - HOUR_MS, to: now, rateHours: 3, usageMultiplier: 1 })
-    ).rejects.toThrow('ClickHouse unavailable');
+    ).rejects.toThrow('history unavailable');
   });
 
   test('historical rates exclude refills and future data and require five minutes of evidence', () => {

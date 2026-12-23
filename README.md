@@ -281,8 +281,8 @@ the whole suite, and CI does that on Linux and macOS. The full check list is in
 - [Local work](docs/local-work.md): jobs, inbox, workflows and handoffs
 - [Compatibility](docs/compatibility.md): the behavior Fleet guarantees and
   why
-- [CLIProxyAPI backend and ClickHouse on NixOS](docs/cliproxyapi-nixos.md): preserve
-  existing auth files while enabling database-backed quota statistics
+- [CLIProxyAPI backend on NixOS](docs/cliproxyapi-nixos.md): run it with your
+  existing auth files
 
 ## License
 

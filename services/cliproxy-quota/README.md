@@ -60,13 +60,13 @@ answer is under an hour old; an unreadable credential directory returns 503.
 
 With `--prometheus-url` and `--management-url` (both loopback), the server
 also serves the management UI's quota history contract from the Prometheus series
-above, in place of the ClickHouse backend:
+above:
 
 - `GET /observability/quota/history`
 - `GET /observability/quota/pools`
 
-Parameters, response shapes and status codes follow CLIProxyAPI's
-`docs/quota-statistics.md`: `from`/`to` in epoch milliseconds (default the
+Parameters, response shapes and status codes follow
+[CLIProxyAPI's](https://github.com/maximilianpw/CLIProxyAPI/blob/5eef07041507dc9be71d0b02b5e8f4911055d7eb/docs/quota-statistics.md): `from`/`to` in epoch milliseconds (default the
 last 24 hours, at most 31 days), `provider`, `account`, `rateHours` 1/3/6 and
 `usageMultiplier` 0/0.5/1/2. Each account contributes its longest recognized
 window (7d over 5h). A pool counts only accounts with a sample inside the last
