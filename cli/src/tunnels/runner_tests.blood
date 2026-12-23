@@ -10,7 +10,7 @@ struct Ran { status: u8, starts: u64, notes: str, seconds: f64 }
 
 /// Runs the runner with these two programs until one of them signals it. `starts` counts ssh,
 /// and `HERE` in either script is the directory of this run.
-fn run_with(dir: str, ssh: str, lsof: str) -> Ran
+fn run_with(dir: str, timing: RunnerSetup, ssh: str, lsof: str) -> Ran
     needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Fs, std.test.Asserts }
     fails { std.sys.IoError, Error, std.Malformed } {
     std.sys.Fs.create_dir_mode(dir, 0o700)?
@@ -20,7 +20,7 @@ fn run_with(dir: str, ssh: str, lsof: str) -> Ran
     let before = std.sys.Stdio.CaptureControl.stderr_text()?.len()
     let from = std.sys.Clock.now()
     let status = run_tunnel(RunnerJob { port: Port.parse("3000")?, ssh_args: ["-N", "a b"] }, RunnerSetup {
-        startup: std.time.millis(150), check: std.time.millis(400), retry: std.time.millis(100),
+        startup: timing.startup, check: timing.check, retry: timing.retry,
         ssh: std.path.join(dir, "ssh"), lsof: std.path.join(dir, "lsof"),
     })?
     let seconds = (std.sys.Clock.now() - from).to_f64() / 1e9
@@ -38,38 +38,46 @@ test "the runner restarts ssh, checks its listener, and ends with its signal" {
         let scratch = std.r#test.TempDir.with_prefix("fleet-runner")?
         defer std.r#test.TempDir.close_quiet(move scratch)
 
-        let failed = run_with(scratch.join("failed")?, "[ $$n = 3 ] && { kill -TERM $$PPID; exec sleep 9; }; exit 255", "exit 0")?
+        // On a loaded machine a process can take most of a second to start, so each case waits long
+        // for what should happen and short only for what the runner must give up on.
+        let startup = std.time.seconds(1)
+        let restarts = RunnerSetup { startup, check: std.time.seconds(10), retry: std.time.millis(100) }
+        let stays = RunnerSetup { startup, check: std.time.seconds(10), retry: std.time.seconds(10) }
+        let gives_up = RunnerSetup { startup, check: std.time.millis(400), retry: std.time.millis(100) }
+
+        let failed = run_with(scratch.join("failed")?, restarts, "[ $$n = 3 ] && { kill -TERM $$PPID; exec sleep 9; }; exit 255", "exit 0")?
         assert failed.status == 143
         assert failed.starts == 3
         assert failed.notes == "fleet-tunnel-runner: ssh exited with status 255; retrying\n".repeat(2)
 
-        let healthy = run_with(scratch.join("healthy")?, r#"echo "$@" >HERE/args; (sleep 0.6; kill -INT $PPID) & exec sleep 9"#, r#"echo "$@" >HERE/lsof-args; exit 0"#)?
+        let healthy = run_with(scratch.join("healthy")?, stays, r#"echo "$@" >HERE/args; exec sleep 9"#, r#"echo "$@" >HERE/lsof-args; (sleep 0.5; kill -INT $PPID) & exit 0"#)?
         assert healthy.status == 130
         assert healthy.starts == 1
         assert healthy.notes.is_empty()
         assert std.sys.Fs.read_text(scratch.join("healthy/args")?)? == "-N a b\n"
         assert std.sys.Fs.read_text(scratch.join("healthy/lsof-args")?)?.contains(" -iTCP@127.0.0.1:3000 -sTCP:LISTEN -t")
 
-        let elsewhere = run_with(scratch.join("elsewhere")?, "[ $$n = 2 ] && kill -TERM $$PPID; exec sleep 9", "exit 1")?
+        let elsewhere = run_with(scratch.join("elsewhere")?, restarts, "[ $$n = 2 ] && kill -TERM $$PPID; exec sleep 9", "exit 1")?
         assert elsewhere.status == 143
         assert elsewhere.starts == 2
         assert elsewhere.notes == "fleet-tunnel-runner: ssh did not own the expected listener; retrying\n"
 
-        let stuck = run_with(scratch.join("stuck")?, "[ $$n = 2 ] && kill -TERM $$PPID; exec sleep 9", "exec sleep 9")?
+        let stuck = run_with(scratch.join("stuck")?, gives_up, "[ $$n = 2 ] && kill -TERM $$PPID; exec sleep 9", "exec sleep 9")?
         assert stuck.starts == 2
-        assert stuck.seconds < 3.0
+        assert stuck.seconds < 8.0
 
-        let during_check = run_with(scratch.join("during")?, "exec sleep 9", "kill -TERM $$PPID; exec sleep 9")?
+        let during_check = run_with(scratch.join("during")?, stays, "exec sleep 9", "kill -TERM $$PPID; exec sleep 9")?
         assert during_check.status == 143
         assert during_check.starts == 1
 
-        let uncheckable = run_with(scratch.join("uncheckable")?, "(sleep 0.6; kill -TERM $$PPID) & exec sleep 9", "")?
+        let uncheckable = run_with(scratch.join("uncheckable")?, stays, "(sleep 2; kill -TERM $$PPID) & exec sleep 9", "")?
         assert uncheckable.starts == 1
         assert uncheckable.notes.contains("keeping ssh without it")
 
-        let backing_off = run_with(scratch.join("backoff")?, "p=$$PPID; (sleep 0.05; kill -TERM $$p) >/dev/null 2>&1 & exit 0", "exit 0")?
+        let backing_off = run_with(scratch.join("backoff")?, stays, "p=$$PPID; (sleep 0.05; kill -TERM $$p) >/dev/null 2>&1 & exit 0", "exit 0")?
         assert backing_off.status == 143
         assert backing_off.starts == 1
+        assert backing_off.seconds < 8.0
     }
 }
 
