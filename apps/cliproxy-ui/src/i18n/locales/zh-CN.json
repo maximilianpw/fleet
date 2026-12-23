@@ -127,6 +127,13 @@
     "system_info": "运行与诊断信息"
   },
   "dashboard": {
+    "quota_runs_out": "按当前用量，{{provider}} 额度预计在 {{time}} 左右用完",
+    "quota_empty": "{{provider}} 额度已用完",
+    "quota_resets": "下次重置：{{time}}",
+    "sign_in_again": "重新登录",
+    "disable_account": "停用",
+    "disable_title": "停用此账号？",
+    "disable_confirm": "停止向“{{name}}”发送请求？之后可在账号页面重新启用。",
     "success_rate": "成功率",
     "traffic_table": "数据表",
     "traffic_table_window": "时间段",

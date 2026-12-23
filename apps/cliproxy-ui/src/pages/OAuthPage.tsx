@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
@@ -14,9 +14,9 @@ import {
   AUTH_FILES_CHANGED_EVENT,
   notifyAuthFilesChanged,
 } from '@/features/authFiles/authFilesEvents';
-import { resolveAuthProvider } from '@/utils/quota/validators';
+import { credentialProvider } from '@/features/authFiles/oauthProvider';
 import { getPluginTitle, resolvePluginAssetURL } from '@/features/plugins/pluginResources';
-import type { AuthFileItem, PluginListEntry } from '@/types';
+import type { PluginListEntry } from '@/types';
 import { createOAuthAttempts, type OAuthAttempt } from './oauthAttempts';
 import { validateDevinCallback } from './devinOAuth';
 import styles from './OAuthPage.module.scss';
@@ -142,13 +142,6 @@ const CREDENTIAL_TYPE_BY_PROVIDER: Record<string, string> = {
   anthropic: 'claude',
 };
 
-const credentialProvider = (file: AuthFileItem): string => {
-  const raw = String(file.provider ?? file.type ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/_/g, '-');
-  return raw === 'kimi-ai' ? raw : resolveAuthProvider(file);
-};
 const SUCCESS_RESET_DELAY_MS = 5000;
 const getProviderI18nPrefix = (provider: string) => provider.replace('-', '_');
 const getAuthKey = (provider: string, suffix: string) =>
@@ -282,6 +275,7 @@ const resolveCallbackUrl = (provider: string, input: string, state?: string): st
 export function OAuthPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const requestedProvider = useSearchParams()[0].get('provider');
   const apiBase = useAuthStore((state) => state.apiBase);
   const { showNotification } = useNotificationStore();
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
@@ -737,6 +731,7 @@ export function OAuthPage() {
         extra={
           <Button
             variant={accounts > 0 ? 'primary' : 'secondary'}
+            autoFocus={provider.id === requestedProvider}
             onClick={() => startAuth(provider.id)}
             loading={state.polling}
             disabled={provider.id === 'devin' && Boolean(state.state)}

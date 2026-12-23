@@ -127,6 +127,13 @@
     "system_info": "Runtime & diagnostics"
   },
   "dashboard": {
+    "quota_runs_out": "{{provider}} is on track to run out around {{time}}",
+    "quota_empty": "{{provider}} has run out of quota",
+    "quota_resets": "Next reset {{time}}",
+    "sign_in_again": "Sign in again",
+    "disable_account": "Disable",
+    "disable_title": "Disable this account?",
+    "disable_confirm": "Stop sending requests to “{{name}}”? You can turn it back on from the accounts page.",
     "success_rate": "Success rate",
     "traffic_table": "Data table",
     "traffic_table_window": "Window",

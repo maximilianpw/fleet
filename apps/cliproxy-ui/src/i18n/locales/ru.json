@@ -126,6 +126,13 @@
     "system_info": "Состояние и диагностика"
   },
   "dashboard": {
+    "quota_runs_out": "Квота {{provider}} закончится примерно {{time}}",
+    "quota_empty": "Квота {{provider}} закончилась",
+    "quota_resets": "Следующий сброс: {{time}}",
+    "sign_in_again": "Войти снова",
+    "disable_account": "Отключить",
+    "disable_title": "Отключить этот аккаунт?",
+    "disable_confirm": "Прекратить отправку запросов через «{{name}}»? Его можно снова включить на странице аккаунтов.",
     "success_rate": "Доля успешных",
     "traffic_table": "Таблица данных",
     "traffic_table_window": "Интервал",

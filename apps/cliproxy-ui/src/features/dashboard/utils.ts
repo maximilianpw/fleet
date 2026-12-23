@@ -1,3 +1,5 @@
+import { QUOTA_TAB_ORDER } from '@/features/quota/constants';
+import type { QuotaProviderType } from '@/features/quota/providers/types';
 /** 供应商展示名。均为专有名词，不进入 i18n。 */
 const PROVIDER_LABELS: Record<string, string> = {
   gemini: 'Gemini',
@@ -67,3 +69,6 @@ export function axisMax(peak: number, intervals: number): number {
   const step = Math.max(1, Math.ceil(niceCeil(peak / intervals)));
   return step * intervals;
 }
+
+export const isQuotaProvider = (value: string): value is QuotaProviderType =>
+  (QUOTA_TAB_ORDER as readonly string[]).includes(value);

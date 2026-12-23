@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { authFilesApi } from '@/services/api';
-import { useAuthStore, useConfigStore, useModelsStore } from '@/stores';
+import { useCallback, useEffect, useMemo } from 'react';
+import { useAuthStore, useConfigStore, useModelsStore, useQuotaStore } from '@/stores';
+import { useAuthFilesData } from '@/features/authFiles/hooks/useAuthFilesData';
 import { useApiKeysForModels } from '@/hooks/useApiKeysForModels';
 import { useProviderRecentRequests } from '@/components/providers/hooks/useProviderRecentRequests';
 import {
@@ -195,17 +195,14 @@ export function useDashboardOverview() {
     enabled: connected,
   });
 
-  const [authFiles, setAuthFiles] = useState<AuthFileItem[] | null>(null);
+  const clearQuotaCache = useQuotaStore((state) => state.clearQuotaCache);
+  const authFilesData = useAuthFilesData({ onFilesMutated: clearQuotaCache });
+  const { files, loading: filesLoading, error: filesError, loadFiles } = authFilesData;
+  const authFiles = filesLoading || filesError ? null : files;
 
   const loadAuthFiles = useCallback(async () => {
-    if (!connected) return;
-    try {
-      const response = await authFilesApi.list();
-      setAuthFiles(response.files);
-    } catch {
-      setAuthFiles(null);
-    }
-  }, [connected]);
+    if (connected) await loadFiles({ background: true });
+  }, [connected, loadFiles]);
 
   const loadModels = useCallback(async () => {
     if (!connected || !apiBase) return;
@@ -291,6 +288,7 @@ export function useDashboardOverview() {
     providers,
     credentials,
     authFiles,
+    accountActions: authFilesData,
     refresh,
   };
 }

@@ -4,30 +4,27 @@ import { useTranslation } from 'react-i18next';
 import { useAuthStore, useThemeStore } from '@/stores';
 import type { ResolvedTheme } from '@/types';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
+import { useInterval } from '@/hooks/useInterval';
 import { formatPercent } from '@/utils/format';
 import type { QuotaStatsPool, QuotaStatsQuery } from '@/services/api/quotaStats';
-import {
-  getAuthFileStatusMessage,
-  getTypeLabel,
-  isProblemAuthFile,
-} from '@/features/authFiles/constants';
+import { getTypeLabel, isProblemAuthFile } from '@/features/authFiles/constants';
 import { QUOTA_PROVIDER_ACCENTS, QUOTA_TAB_ORDER } from '@/features/quota/constants';
 import { QuotaProviderIcon } from '@/features/quota/components/QuotaProviderIcon';
 import { useQuotaStats } from '@/features/quota/hooks/useQuotaStats';
 import { classifyQuotaFiles } from '@/features/quota/logic';
+import { POOL_REFRESH_MS } from '@/features/quota/poolModel';
 import type { QuotaProviderType } from '@/features/quota/providers/types';
 import { useDashboardOverview } from './hooks/useDashboardOverview';
+import { AttentionList } from './components/AttentionList';
 import { Meter } from './components/Meter';
 import { Sparkline } from './components/Sparkline';
 import { ThroughputChart } from './components/ThroughputChart';
-import { providerLabel, splitWindowMinutes, toneForSuccessRate } from './utils';
+import { quotaWarnings } from './quotaWarnings';
+import { isQuotaProvider, providerLabel, splitWindowMinutes, toneForSuccessRate } from './utils';
 import styles from './dashboard.module.scss';
 
 const DASH = '—';
 const HOUR_MS = 3_600_000;
-
-const isQuotaProvider = (value: string): value is QuotaProviderType =>
-  (QUOTA_TAB_ORDER as readonly string[]).includes(value);
 
 export function DashboardPage() {
   const { t, i18n } = useTranslation();
@@ -42,6 +39,7 @@ export function DashboardPage() {
     providers,
     credentials,
     authFiles,
+    accountActions,
     refresh,
   } = useDashboardOverview();
 
@@ -50,6 +48,7 @@ export function DashboardPage() {
     setNow(Date.now());
     await refresh();
   }, connected);
+  useInterval(() => setNow(Date.now()), connected ? POOL_REFRESH_MS : null);
 
   const quotaQuery = useMemo<QuotaStatsQuery>(
     () => ({ from: now - 24 * HOUR_MS, to: now, rateHours: 3, usageMultiplier: 1 }),
@@ -62,15 +61,11 @@ export function DashboardPage() {
     return QUOTA_TAB_ORDER.filter((provider) => present.has(provider));
   }, [authFiles]);
 
-  const attention = useMemo(
-    () =>
-      (authFiles ?? []).filter(isProblemAuthFile).map((file) => ({
-        key: file.name,
-        name: file.email || file.name,
-        provider: String(file.type ?? ''),
-        message: getAuthFileStatusMessage(file) || t('dashboard.health_unavailable'),
-      })),
-    [authFiles, t]
+  const attention = useMemo(() => (authFiles ?? []).filter(isProblemAuthFile), [authFiles]);
+
+  const warnings = useMemo(
+    () => quotaWarnings(quotaStats?.data?.pools ?? [], now),
+    [quotaStats, now]
   );
 
   const windowLabel = useMemo(() => {
@@ -145,6 +140,26 @@ export function DashboardPage() {
         <h1>{t('nav.dashboard')}</h1>
         <p>{headerMeta.join(' · ')}</p>
       </header>
+
+      {warnings.length > 0 && (
+        <ul className={styles.warnings} role="status">
+          {warnings.map(({ provider, emptyAt, resetAt }) => (
+            <li key={provider}>
+              <strong>
+                {emptyAt === null
+                  ? t('dashboard.quota_empty', { provider: getTypeLabel(t, provider) })
+                  : t('dashboard.quota_runs_out', {
+                      provider: getTypeLabel(t, provider),
+                      time: instant(emptyAt),
+                    })}
+              </strong>
+              {resetAt !== null && (
+                <span>{t('dashboard.quota_resets', { time: instant(resetAt) })}</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
 
       <section className={styles.section} aria-labelledby="dashboard-quota">
         <div className={styles.sectionHead}>
@@ -266,19 +281,12 @@ export function DashboardPage() {
               )}
             </p>
           ) : (
-            <ul className={styles.attention}>
-              {attention.map((item) => (
-                <li key={item.key}>
-                  <span className={styles.providerName}>
-                    {isQuotaProvider(item.provider) && (
-                      <QuotaProviderIcon provider={item.provider} resolvedTheme={resolvedTheme} />
-                    )}
-                    {item.name}
-                  </span>
-                  <span className={styles.attentionMessage}>{item.message}</span>
-                </li>
-              ))}
-            </ul>
+            <AttentionList
+              files={attention}
+              actions={accountActions}
+              disabled={!connected}
+              resolvedTheme={resolvedTheme}
+            />
           )}
         </section>
 

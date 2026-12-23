@@ -289,6 +289,35 @@
   overflow-wrap: anywhere;
 }
 
+.attentionActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.warnings {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 14px 20px;
+  border: 1px solid var(--amber-30);
+  border-radius: 11px;
+  background: var(--amber-10);
+  color: var(--amber-text);
+  font-size: 14px;
+  li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 12px;
+  }
+  strong {
+    font-weight: 600;
+  }
+}
+
 .runtime {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

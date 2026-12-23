@@ -1,4 +1,5 @@
 import { apiClient } from './client';
+import { isRecord } from '@/utils/helpers';
 
 /** Management API boundary. ClickHouse credentials never enter the browser. */
 export type QuotaStatsPoint = { at: number; value: number };
@@ -51,16 +52,19 @@ export type QuotaStatsData = {
   history: Record<string, QuotaStatsSample[]>;
 };
 
+const unexpectedReply = () => new Error('Unexpected quota history reply');
+
 export const quotaStatsApi = {
   async readPools(query: QuotaStatsQuery, signal?: AbortSignal): Promise<QuotaStatsPool[]> {
     const { rateHours, usageMultiplier, ...range } = query;
-    const response = await apiClient.get<{ pools: QuotaStatsPool[] }>(
+    const response = await apiClient.get<{ pools?: QuotaStatsPool[] }>(
       '/observability/quota/pools',
       {
         params: { ...range, rateHours, usageMultiplier },
         signal,
       }
     );
+    if (!Array.isArray(response?.pools)) throw unexpectedReply();
     return response.pools;
   },
   async read(query: QuotaStatsQuery, signal?: AbortSignal): Promise<QuotaStatsData> {
@@ -72,11 +76,12 @@ export const quotaStatsApi = {
     };
     const [pools, history] = await Promise.all([
       quotaStatsApi.readPools(query, signal),
-      apiClient.get<{ history: QuotaStatsData['history'] }>('/observability/quota/history', {
+      apiClient.get<{ history?: QuotaStatsData['history'] }>('/observability/quota/history', {
         params: range,
         signal,
       }),
     ]);
+    if (!isRecord(history?.history)) throw unexpectedReply();
     return { pools, history: history.history };
   },
 };
