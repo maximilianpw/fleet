@@ -14,7 +14,6 @@ priv fn list_row(name: str, user: str, target: str, role: str, client: str, alia
     "${pad(name, 18)} ${pad(user, 12)} ${pad(target, 24)} ${pad(role, 16)} ${pad(client, 8)} $aliases\n"
 }
 
-/// Fields are in the order the Rust release printed them.
 @derive(std.Json)
 priv struct ListedHost {
     aliases: Vec<str>

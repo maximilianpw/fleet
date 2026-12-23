@@ -2,6 +2,7 @@
 # Each array is one command and its literal arguments. Stop at the first failure.
 [workflows]
 cli = [
+  ["nix", "develop", "-c", "blood", "pkg", "fetch"],
   ["nix", "develop", "-c", "blood", "check"],
   ["nix", "build", "path:.#fleet", "path:.#checks.x86_64-linux.fleet", "path:.#checks.x86_64-linux.home-manager", "--no-link"],
 ]

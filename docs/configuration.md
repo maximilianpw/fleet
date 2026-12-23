@@ -203,20 +203,8 @@ declares `launchd.agents."fleet-tunnel-PORT"` with Label
 `org.nix-community.home.fleet-tunnel-PORT`. Linux configs do not install
 those jobs.
 
-Each tunnel agent starts at load and uses
-`KeepAlive.SuccessfulExit = false`. This is a crash fallback for the runner;
-the primary transport recovery mechanism is inside `fleet-tunnel-runner`.
-After an unexpected SSH exit, SSH spawn failure, or failed startup-listener
-check, the runner reaps its owned child, waits 30 seconds, and tries again. The
-wait is interruptible, and a healthy SSH child has no lifetime limit. The
-30-second runner delay and launchd `ThrottleInterval` intentionally match.
-
-`fleet tunnel pause PORT` disables and boots out the job, terminating the
-long-lived runner and preventing its internal retry loop from continuing.
-`fleet tunnel resume PORT` re-enables it before bootstrap or kickstart. The
-launchd fallback remains useful if the runner itself crashes, but a domain-wide
-on-demand-only state can defer that fallback; the plist policy cannot override
-domain scheduling.
+Each tunnel job starts at load. How it reconnects, and what pause and resume do,
+is in [Compatibility](compatibility.md#tunnels).
 
 After a package transition changes a job's `ProgramArguments`, launchd may
 leave the replacement job loaded but stopped or uninitialized. Inspect
@@ -229,22 +217,6 @@ launchd activation defect rather than expected steady state.
 It does not generate SSH identities, overwrite `~/.ssh/config`, register
 Herdr machines, or install public keys. Personal inventory, trust, and
 `hosts.json` / `FLEET.md` exports stay in the consumer.
-
-### Nix projection
-
-| Personal source | Runtime field |
-| --- | --- |
-| hostname / inventory key | `current_host` / hosts table key |
-| remote inventory key | `ssh_target`, never `host.hostName` |
-| `host.hostName` | `display_target` |
-| `host.user`, role, aliases, os, gui | `user`, `role`, `aliases`, `os`, `gui` |
-| `host.client != null` | `client_enrolled` |
-| `host.longRunningAgents` | `long_running_agents` |
-| `host.tmuxCommand`, `tmuxSession`, optional `t3codePort` | `tmux_command`, `tmux_session`, optional `t3code_port` |
-| remote canonical key or alias token | `ssh_target = token`, `tmux_target = tm-token`, `forward_target = fleet-forward-token`, with `alias_targets` for aliases |
-| `localInventoryHost.darwin` | `tunnels.supervisor` `launchd` or `none` |
-| mapping host, localPort, remotePort, remoteHost or localhost | `host`, `local_port`, `remote_port`, `remote_host` |
-| mapping localPort | `label` `org.nix-community.home.fleet-tunnel-PORT` |
 
 `list` keeps column order `HOST USER TARGET ROLE CLIENT ALIASES`, sorts
 canonical names, joins aliases with commas and no spaces, and prints client

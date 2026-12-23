@@ -6,11 +6,6 @@ TypeScript run directly by Bun with no runtime dependencies:
 - `cliproxy-quota-server`: loopback HTTP endpoint on the CLIProxyAPI host.
 - `cliproxyapi-util quota [--json]`: report for any host, read over HTTP.
 
-Moved here from `pi-config` (`cli/cliproxyapi-quota-server.ts`,
-`cli/cliproxyapi-util.ts`, and the readers in
-`extensions/cliproxyapi/client.ts`) by stage 4 of
-[the monorepo plan](../../docs/monorepo-migration-plan.md).
-
 ## HTTP contract
 
 `GET /quota/v1/{claude,codex,xai}`:

@@ -1,7 +1,7 @@
 /**
  * Quota-only loopback HTTP surface for CLIProxyAPI credentials.
  *
- * Contract, unchanged from the pi-config implementation:
+ * Contract:
  *   GET /quota/v1/{claude,codex,xai}
  *     200 ProviderQuota JSON, `cache-control: no-store`
  *     404 unknown path, non-GET method, or no credential for the provider

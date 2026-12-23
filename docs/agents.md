@@ -36,9 +36,8 @@ stored on one line without control characters. Records live in
 
 `fleet hook` exits 0 on success and 1 on any error, including arguments the
 command-line parser rejects. It never exits 2, which Claude Code treats as
-"block" for some hooks. Older Fleet builds do not have
-`hook`, and clap exits 2 for an unknown subcommand. So always guard hook
-commands with `|| true` until every host runs a Fleet with `hook`.
+"block" for some hooks. A Fleet too old to know `hook` does exit 2, so guard hook
+commands with `|| true`.
 
 ### Claude Code
 

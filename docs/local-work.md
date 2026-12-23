@@ -8,7 +8,7 @@ service.
 ## Run a check and return to it
 
 ```sh
-id=$(fleet job start --name tests -- cargo test --locked)
+id=$(fleet job start --name tests -- make test)
 fleet job show "$id"
 fleet job logs "$id" -f
 fleet job wait "$id"
@@ -76,8 +76,8 @@ running it, especially on a branch from another contributor.
 ```toml
 [workflows]
 check = [
-  ["cargo", "fmt", "--all", "--check"],
-  ["cargo", "test", "--locked"],
+  ["make", "lint"],
+  ["make", "test"],
 ]
 ```
 

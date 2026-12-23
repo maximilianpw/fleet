@@ -94,6 +94,7 @@ on Apple silicon, or x86-64 Linux with AVX2):
 
 ```sh
 git clone https://github.com/maximilianpw/fleet && cd fleet
+blood pkg fetch
 blood build fleet.main -o fleet
 blood build fleet_tunnel_runner.main -o fleet-tunnel-runner
 ```
@@ -190,14 +191,14 @@ fleet repos fix '~/src/app' --from https://forge.example.test/old/app.git --to h
 ```
 
 See the [four-slide demo](docs/fleet-repos.html) or the
-[JSON and safety reference](docs/compatibility.md#repository-commands).
+[JSON and safety reference](docs/repos.md).
 
 ## Local jobs and handoffs
 
 Start a check, keep working in the same terminal and return to the result.
 
 ```sh
-id=$(fleet job start --name tests -- cargo test --locked)
+id=$(fleet job start --name tests -- make test)
 fleet inbox --watch
 fleet job wait "$id"
 fleet handoff --goal "Review the test results" --next "Resolve any failures"
@@ -248,7 +249,7 @@ This repository is a small monorepo:
 | `nix/` | Nix packages, the Home Manager module, NixOS modules and tests |
 | `apps/cliproxy-ui/` | A management UI for CLIProxyAPI, packaged as one HTML file |
 | `services/cliproxy-quota/` | A quota endpoint for CLIProxyAPI ([README](services/cliproxy-quota/README.md)) |
-| `docs/` | Configuration, agents, compatibility, and migration notes |
+| `docs/` | The reference pages listed below |
 | `skills/` | The `remote-development` agent skill for driving Fleet |
 
 The CLIProxy pieces are packaged here for convenience and are independent of
@@ -268,20 +269,20 @@ alejandra --check flake.nix nix
 ```
 
 The tests never contact real hosts. They use temporary home directories and
-fake `ssh`, `tmux`, and `tailscale` executables. Building the
-Nix package runs the whole suite, and CI does that on Linux and macOS. The full check list
-is in [AGENTS.md](AGENTS.md).
+fake `ssh`, `tmux`, and `tailscale` executables. Building the Nix package runs
+the whole suite, and CI does that on Linux and macOS. The full check list is in
+[AGENTS.md](AGENTS.md).
 
 ## Docs
 
 - [Configuration](docs/configuration.md)
 - [Agent status and session move](docs/agents.md)
+- [Repository commands](docs/repos.md): JSON fields and safety rules
+- [Local work](docs/local-work.md): jobs, inbox, workflows and handoffs
 - [Compatibility](docs/compatibility.md): the behavior Fleet guarantees and
   why
 - [prox backend and ClickHouse on NixOS](docs/cliproxyapi-nixos.md): preserve
   existing auth files while enabling database-backed quota statistics
-- [Migration baseline](docs/migration-baseline.md) and
-  [monorepo migration plan](docs/monorepo-migration-plan.md)
 
 ## License
 

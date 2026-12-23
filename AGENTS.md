@@ -1,18 +1,21 @@
 # Fleet
 
-Monorepo for operational software: the Blood CLI with an optional Home Manager
-module, the CLIProxy management UI, and the CLIProxy quota service with its
-NixOS module. OpenSSH, tmux, and launchd stay the
-CLI backends. Personal inventory, trust, and machine configuration stay in the
-consumer Nix config. Staged migration status:
-[docs/monorepo-migration-plan.md](docs/monorepo-migration-plan.md).
+Monorepo for operational software: the Fleet CLI, written in Blood, with an
+optional Home Manager module; the CLIProxy management UI; and the CLIProxy
+quota service with its NixOS module. OpenSSH, tmux and launchd stay the CLI's
+backends. Machine inventory, trust and host configuration stay in the consumer's
+Nix config.
 
-Read [docs/configuration.md](docs/configuration.md) before changing the TOML
-schema, lookup order, or `programs.fleet.settings`. Read
-[docs/compatibility.md](docs/compatibility.md) before changing command
-dispatch, SSH argv, doctor, or launchd labels. Read
-[docs/migration-baseline.md](docs/migration-baseline.md) before claiming
-parity with the Bash sources.
+Read before changing:
+
+- the CLI's code: [cli/README.md](cli/README.md), the map
+- the TOML schema, lookup order or `programs.fleet.settings`:
+  [docs/configuration.md](docs/configuration.md)
+- command dispatch, SSH argv, doctor or launchd labels:
+  [docs/compatibility.md](docs/compatibility.md)
+- `fleet repos`: [docs/repos.md](docs/repos.md)
+- `fleet hook` or `fleet move`: [docs/agents.md](docs/agents.md)
+- `job`, `inbox`, `workflow` or `handoff`: [docs/local-work.md](docs/local-work.md)
 
 ## Safety
 
@@ -28,6 +31,32 @@ Public examples and tests use fictional hosts and temporary paths. Personal
 inventory, keys, and absolute developer paths stay out of this repository.
 Fleet's own licensing stays unset; there is no root LICENSE file.
 `apps/cliproxy-ui/LICENSE` is the UI's upstream MIT license. Keep it.
+
+## Writing Blood
+
+Blood is pre-alpha and changes between releases, so the compiler, `package.lock`
+and `nix/packages/fleet.nix` move together. To update: change the version and
+hashes in `nix/packages/blood.nix`, run `blood pkg update`, then set
+`outputHash` in `nix/packages/fleet.nix` to `lib.fakeHash` and rebuild to get
+the new value. Read `blood guide` rather than relying on memory of the language.
+
+- Follow the shape **ask, read the answer, decide, print**. Reading, deciding and
+  printing are plain functions with no `needs`, so tests call them with text.
+- Start programs only through `Exec` (`cli/src/base/exec.blood`), so tests can
+  answer for them. Commands that hand over the terminal return a `Planned` for
+  `replace_with`.
+- Fail with `Error` (`cli/src/base/error.blood`): `.Invalid` when nothing ran,
+  `.Failed` when the work did not succeed, `.Status` for a documented exit code.
+  Only `main.blood` prints the error that ends a command and picks the exit code.
+- Say "could not tell" with `.None` or an `Unknown` case, never with an empty
+  list, zero or `false`. Refuse a destructive step when the answer is unknown.
+- Use an enum for states that exclude each other, not several flags.
+- Values that reach a remote shell go through the quoting in `cli/src/remote/`.
+- Begin each file with one sentence on what it is for, then its main function.
+  File names are unique, because folders do not change what code is called.
+  `remote/` and `base/` never use the folders above them.
+- Put a test beside the code it covers; use `cli/tests/` for whole commands. After
+  adding a test for a rule, break the rule once and see the test fail.
 
 ## Commands
 
@@ -45,6 +74,7 @@ The Nix package runs that test line too. Without `FLEET_BIN`, the tests in
 `cli/tests/program_tests.blood` pass without doing anything. Rebuild the
 program first, or they test the old one. The suite needs real git, fish, lsof
 and ps, and fails without them.
+`blood pkg fetch` is needed once per machine and after `package.lock` changes.
 Blood has no formatter yet. `blood lint` gives advice; it is not a gate.
 
 Nix, on Linux:
@@ -91,12 +121,6 @@ pins, runtime config, auth-directory handling, or database initialization. The
 module reuses existing runtime credentials; host adoption and activation remain
 in the consumer config. Never copy auth files or secret values into the store.
 
-Blood is pre-alpha and changes between releases, so the compiler, `package.lock`
-and `nix/packages/fleet.nix` move together. To update: change the version and
-hashes in `nix/packages/blood.nix`, run `blood pkg update`, then set
-`outputHash` in `nix/packages/fleet.nix` to `lib.fakeHash` and rebuild to get
-the new value. Read `blood guide` rather than relying on memory of the language.
-
 `fleet --config PATH config validate` is the config bridge: exit 0 valid,
 exit 2 invalid, no SSH or supervisor spawn. Help, version, and completions
 succeed with an empty HOME.
@@ -104,40 +128,32 @@ succeed with an empty HOME.
 Keep source control local until a commit is requested. Host activation, live
 launchctl, and publishing are separate approvals.
 
+## Releasing
+
+The version is in `cli/package.blood`, `tunnel-runner/package.blood` and
+`cli/src/command_line/version.blood`; the README's install examples name the tag.
+CI must pass on both forges.
+
 ## Layout
 
 - `workspace.blood`, `package.lock`: Blood workspace of `cli/` and `tunnel-runner/`
-- `cli/README.md`: the map of the CLI's code; keep it true when files move
-- `cli/src/`: one namespace, `fleet`, in a folder per topic, with tests beside the code. File
-  names are unique, because folders do not change what code is called. `main.blood` is the only
-  place that turns an `Error` into a message and exit code
-- `cli/tests/`: tests of whole commands. `world_tests.blood` has the fake machine and shared
-  helpers; `program_tests.blood` drives the built program named by `FLEET_BIN`
-- `tunnel-runner/`: the `fleet-tunnel-runner` entry point; its logic is `cli/src/tunnels/runner.blood`
-- `cli/examples/config.toml`: manual file, `supervisor = "none"`
+- `cli/`: the CLI. Keep the map in `cli/README.md` true when files move
+- `cli/tests/world_tests.blood`: the fake machine and shared helpers;
+  `program_tests.blood` drives the built program named by `FLEET_BIN`
+- `tunnel-runner/`: the `fleet-tunnel-runner` entry point; its logic is
+  `cli/src/tunnels/runner.blood`. launchd runs it with a local port, then SSH
+  arguments. Keep that argv stable
 - `skills/remote-development/SKILL.md`: agent skill installed by the Skills
   CLI; update it when a command's behavior or safety rules change
 - `apps/cliproxy-ui/`: React/Vite management UI, built to one HTML file
 - `services/cliproxy-quota/`: quota endpoint and `cliproxyapi-util`, run by Bun
-- `nix/packages/blood.nix`: the pinned compiler, from its release files
-- `nix/packages/fleet.nix`: both binaries, completions, wrapped PATH
-- `nix/packages/cliproxy-ui.nix`: `$out/share/cliproxy-ui/management.html`
-- `nix/packages/cliproxyapi.nix`: pinned customized backend, quota schema and API docs
-- `nix/modules/cliproxyapi.nix`: backend and optional loopback ClickHouse initialization
-- `nix/packages/cliproxy-quota.nix`: `cliproxy-quota-server`, `cliproxyapi-util`
-- `nix/modules/cliproxy-quota.nix`: `nixosModules.cliproxy-quota`, unit `cliproxyapi-quota`
-- `nix/tests/cliproxy-quota.nix`: NixOS VM test for that module
-- `nix/tests/cliproxyapi.nix`: NixOS VM test for the backend with ClickHouse
-- `nix/modules/home-manager.nix`: `programs.fleet.enable`, `.package`, snake_case `.settings`
-- `.tangled/workflows/ci.yml`: Linux Blood check, UI verification and Nix package checks
-- `.github/workflows/check.yml`: macOS Nix checks, which run the CLI's tests,, Linux KVM tests
+- `nix/packages/`, `nix/modules/`, `nix/tests/`: one file per package, module
+  and NixOS VM test
+- `.tangled/workflows/ci.yml`: Linux checks, UI verification and Nix packages
+- `.github/workflows/check.yml`: macOS Nix checks, which run the CLI's tests, and
+  the Linux tests that need KVM
 
 Each package's Nix source is scoped to its own directory, so editing one
 package does not rebuild the others. The UI version string is
 `cliproxy-ui-<Fleet short rev>`, supplied by the flake. Never derive it from
 git tags; those version the CLI.
-
-`fleet` is the public CLI. `fleet-tunnel-runner` is the supervisor entry
-point: local port, then SSH arguments. Keep that argv stable.
-
-New public examples use fictional names and temporary paths.
