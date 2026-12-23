@@ -58,7 +58,7 @@ Management requests use `Authorization: Bearer <MANAGEMENT_KEY>`. Remote access 
 
 ### Quota pool data source
 
-The prox Quota Management overview reads the ClickHouse-backed management API in
+The Quota Management overview reads the ClickHouse-backed management API in
 [maximilianpw/CLIProxyAPI](https://github.com/maximilianpw/CLIProxyAPI):
 `GET /v8/management/observability/quota/history` and
 `GET /v8/management/observability/quota/pools`. Both use the existing management

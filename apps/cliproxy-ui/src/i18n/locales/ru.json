@@ -1757,7 +1757,6 @@
     "toggle_collapse": "Свернуть боковую панель",
     "expand": "Развернуть",
     "collapse": "Свернуть",
-    "subtitle": "Консоль управления CLI Proxy API",
     "auth_files_count": "Файлов аутентификации: {{count}}"
   },
   "footer": {

@@ -52,7 +52,7 @@ in {
     history = mkOption {
       default = null;
       description = ''
-        Serve `GET /observability/quota/{history,pools}`, the prox UI's quota
+        Serve `GET /observability/quota/{history,pools}`, the management UI's quota
         history contract, from a Prometheus that scrapes this service's
         `/metrics`. Requests are authenticated by forwarding their
         `Authorization` header to CLIProxyAPI's management API.

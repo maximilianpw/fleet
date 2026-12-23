@@ -15,7 +15,7 @@ import { NavLink, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { PageTransition } from '@/components/common/PageTransition';
-import { ProxLogo } from '@/components/ui/ProxLogo';
+import { AppLogo } from '@/components/ui/AppLogo';
 import { MainRoutes } from '@/router/MainRoutes';
 import { authFilesApi, pluginsApi } from '@/services/api';
 import {
@@ -1136,12 +1136,12 @@ export function MainLayout() {
           className={`sidebar ${sidebarOpen ? 'open' : ''} ${sidebarCollapsed ? 'collapsed' : ''}`}
         >
           <div className="sidebar-header">
-            <div className="sidebar-brand" title="prox">
-              <ProxLogo className="sidebar-brand-logo" />
+            <div className="sidebar-brand" title={t('splash.title')}>
+              <AppLogo className="sidebar-brand-logo" />
               {showSidebarLabels && (
                 <span className="sidebar-brand-text">
-                  <span className="sidebar-brand-title">prox</span>
-                  <span className="sidebar-brand-subtitle">{t('sidebar.subtitle')}</span>
+                  <span className="sidebar-brand-title">{t('splash.title')}</span>
+                  <span className="sidebar-brand-subtitle">{t('splash.subtitle')}</span>
                 </span>
               )}
             </div>

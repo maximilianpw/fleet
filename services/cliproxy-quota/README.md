@@ -59,7 +59,7 @@ answer is under an hour old; an unreadable credential directory returns 503.
 ## Quota history
 
 With `--prometheus-url` and `--management-url` (both loopback), the server
-also serves the prox UI's quota history contract from the Prometheus series
+also serves the management UI's quota history contract from the Prometheus series
 above, in place of the ClickHouse backend:
 
 - `GET /observability/quota/history`

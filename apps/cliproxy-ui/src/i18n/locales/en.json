@@ -57,7 +57,7 @@
     "unsaved_changes_message": "You have unsaved changes. Leaving now will discard them. Do you want to leave?"
   },
   "title": {
-    "login": "prox"
+    "login": "CLI Proxy API Management Center"
   },
   "splash": {
     "title": "CLI Proxy API",
@@ -1695,7 +1695,7 @@
   },
   "system_info": {
     "title": "About",
-    "about_title": "prox",
+    "about_title": "CLI Proxy API Management Center",
     "models_title": "Available Models",
     "models_desc": "Shows the /models response and uses saved API keys for auth automatically.",
     "models_loading": "Loading available models...",
@@ -1761,7 +1761,6 @@
     "toggle_collapse": "Collapse sidebar",
     "expand": "Expand",
     "collapse": "Collapse",
-    "subtitle": "CLI Proxy API Console",
     "auth_files_count": "Authentication files: {{count}}"
   },
   "footer": {

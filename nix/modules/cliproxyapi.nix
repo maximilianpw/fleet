@@ -23,7 +23,7 @@ in {
     };
     uiPackage = mkOption {
       type = types.package;
-      description = "Fleet prox UI package; also usable by an existing Nginx alias.";
+      description = "Fleet management UI package; also usable by an existing Nginx alias.";
     };
     user = mkOption {
       type = types.str;

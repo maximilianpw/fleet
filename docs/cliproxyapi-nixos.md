@@ -1,4 +1,4 @@
-# prox backend and ClickHouse on NixOS
+# CLIProxyAPI backend and ClickHouse on NixOS
 
 Fleet exports `packages.x86_64-linux.cliproxyapi` and
 `nixosModules.cliproxyapi`. The package builds the customized
@@ -147,7 +147,7 @@ not every credential configured on the host.
    Review the activation diff before approving a live switch.
 3. After an authorized switch, inspect `clickhouse`, `cliproxyapi-quota-schema`,
    `cliproxyapi` and `cliproxyapi-quota` units. Check the credential list and
-   unchanged `auth_index` values through the existing prox domain. Verify the
+   unchanged `auth_index` values through the existing management domain. Verify the
    `/v8/management/observability/quota/pools` response using the existing
    management login; empty 200 is healthy storage, not evidence of collection.
 4. Generate real observations through supported ingestion or an approved
